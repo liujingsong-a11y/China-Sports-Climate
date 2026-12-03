@@ -245,7 +245,7 @@ def dummy(c):
     c=factor(c);return sparse.csr_matrix((np.ones(len(c)),(np.arange(len(c)),c)),shape=(len(c),int(c.max())+1))
 def prepare(z,people,features):
     z=z.sort_values(["id","date"]).copy()
-    pi=pd.Categorical(z.id,categories=people).codes
+    pi=pd.Categorical(z.id,categories=people).codes.astype(np.int64)
     assert (pi>=0).all()
     X=z[features].to_numpy(float)
     n,k=X.shape
