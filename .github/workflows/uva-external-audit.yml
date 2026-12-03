@@ -1,0 +1,29 @@
+name: UVA external cohort feasibility audit
+on:
+  push:
+    paths:
+      - 'analysis/uva_external_audit.py'
+      - '.github/workflows/uva-external-audit.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      OPENBLAS_NUM_THREADS: '2'
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests pandas numpy statsmodels
+      - run: python -u analysis/uva_external_audit.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shanghai-uva-audit-results
+          path: uva-audit-results/
+          if-no-files-found: warn
