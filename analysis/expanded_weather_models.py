@@ -16,9 +16,9 @@ OUT.mkdir(exist_ok=True)
 SPORTS=["running","cycling","hiking","mountaineering"]
 UNITS={"tmean":5,"tmax":5,"tmin":5,"prec":10,"rh":10,"ssd":2,"wind":1}
 OTHER=["prec","rh","ssd","wind"]
-rows=[]; contrasts=[]; errors=[]; coverage=[]
+rows=[]; contrasts=[]; errors=[]; coverage=[]; samples=[]; nonlinear_tests=[]; skips=[]
 def save():
-    for name,items in [("effects",rows),("sport_contrasts",contrasts),("coverage",coverage)]:
+    for name,items in [("effects",rows),("sport_contrasts",contrasts),("coverage",coverage),("model_samples",samples),("nonlinear_tests",nonlinear_tests),("skipped_models",skips)]:
         pd.DataFrame(items).to_csv(OUT/(name+".csv"),index=False)
     (OUT/"errors.json").write_text(json.dumps(errors,ensure_ascii=False,indent=2))
 def fit(q,y,X,fe):
@@ -37,7 +37,9 @@ def prep(q,vs):
     for v in vs: X[v]=q[v]/UNITS[v]
     return X
 def run_one(q,vs,tag,sport,y):
-    if len(q)<300 or q.city.nunique()<15: return
+    samples.append(dict(spec=tag,sport=sport,outcome=y,variables=";".join(vs),n=len(q),cities=q.city.nunique(),city_days=q.city_day.nunique(),year_min=q.year.min(),year_max=q.year.max()))
+    if len(q)<300 or q.city.nunique()<15:
+        skips.append(dict(spec=tag,sport=sport,outcome=y,reason="insufficient tracks or clusters",n=len(q))); return
     nc=q.city.nunique()
     try:
         f=fit(q,y,prep(q,vs),q[["city_month","city_year","weekday"]])
@@ -46,7 +48,9 @@ def run_one(q,vs,tag,sport,y):
             rows.append(dict(spec=tag,sport=sport,outcome=y,variable=v,increment=UNITS[v],n=len(q),cities=nc,city_days=q.city_day.nunique(),**contrast(f,{v:1},nc)))
     except Exception as e: errors.append(dict(spec=tag,sport=sport,outcome=y,error=str(e)[:350]))
 def run_interaction(q,vs,tag,y):
-    if len(q)<1000 or q.city.nunique()<15 or q.groupby("sport").size().reindex(SPORTS,fill_value=0).min()<300: return
+    samples.append(dict(spec=tag+"_contrast",sport="all",outcome=y,variables=";".join(vs),n=len(q),cities=q.city.nunique(),city_days=q.city_day.nunique(),year_min=q.year.min(),year_max=q.year.max()))
+    if len(q)<1000 or q.city.nunique()<15 or q.groupby("sport").size().reindex(SPORTS,fill_value=0).min()<300:
+        skips.append(dict(spec=tag+"_contrast",outcome=y,reason="insufficient tracks or clusters",n=len(q))); return
     nc=q.city.nunique()
     try:
         x=prep(q,vs)
@@ -62,7 +66,8 @@ def run_interaction(q,vs,tag,y):
     except Exception as e: errors.append(dict(spec=tag,outcome=y,error=str(e)[:350]))
 def run_nonlinear(q,vs,tag,sport,y):
     from patsy import dmatrix,build_design_matrices
-    if len(q)<500 or q.city.nunique()<15: return
+    if len(q)<500 or q.city.nunique()<15:
+        skips.append(dict(spec=tag,sport=sport,outcome=y,reason="insufficient tracks or clusters",n=len(q))); return
     nc=q.city.nunique()
     try:
         x=prep(q,vs)
@@ -92,6 +97,12 @@ def main():
     for s,q in df.groupby("sport"):
         coverage.append(dict(sport=s,n=len(q),complete7=int(q[list(UNITS)].notna().all(axis=1).sum()),**{v:int(q[v].notna().sum()) for v in UNITS}))
     save()
+    # Compare all seven variables on one identical complete-case sample.
+    common=df.dropna(subset=list(UNITS))
+    for sport,q in common.groupby("sport"):
+        for y in ["distance_km","duration_min"]:
+            for v in UNITS:
+                run_one(q,[v],"single_complete7",sport,y)
     # Use separate temperature specifications to avoid multicollinearity.
     for temp in ["tmean","tmax","tmin"]:
         vs=[temp]+OTHER
@@ -100,13 +111,26 @@ def main():
                 for v in ([temp]+OTHER if temp=="tmean" else [temp]):
                     run_one(q.dropna(subset=[v]),[v],"single_available",s,y)
                 joint=q.dropna(subset=vs)
+                complete=q.dropna(subset=list(UNITS))
+                run_one(complete,vs,"joint_complete7_"+temp,s,y)
                 run_one(joint,[temp],"temperature_same_sample_"+temp,s,y)
                 run_one(joint,vs,"joint_"+temp,s,y)
                 if temp=="tmean":
                     run_one(joint[~joint.year.between(2020,2022)],vs,"joint_exclude_2020_2022",s,y)
                     run_nonlinear(joint,vs,"joint_spline",s,y)
+                    run_one(joint[~joint.year.isin([2020,2021,2022,2025])],vs,"joint_exclude_pandemic_and_2025",s,y)
+                    for yr in sorted(joint.year.unique()):
+                        run_one(joint[joint.year!=yr],vs,"joint_leave_year_"+str(yr),s,y)
+                    for v in UNITS:
+                        single=q.dropna(subset=[v]);run_one(single[~single.year.between(2020,2022)],[v],"single_exclude_pandemic",s,y)
+                    six=[temp,"prec","ssd","wind"]
+                    run_one(q.dropna(subset=six),six,"joint_without_rh_sensitivity",s,y)
+                    # Formal sport contrasts on available cases even if RH is unavailable.
         for y in ["distance_km","duration_min"]:
             run_interaction(df.dropna(subset=vs),vs,"joint_"+temp,y)
+            for v in ([temp]+OTHER if temp=="tmean" else [temp]):
+                run_interaction(df.dropna(subset=[v]),[v],"single_available",y)
+            run_interaction(common,vs,"joint_complete7_"+temp,y)
         save()
         pd.DataFrame(curves).to_csv(OUT/"nonlinear_curves.csv",index=False)
     for name,items in [("effects",rows),("sport_contrasts",contrasts)]:
@@ -115,5 +139,5 @@ def main():
             for spec,ix in m.groupby("spec").groups.items():
                 m.loc[ix,"p_fdr_within_spec"]=multipletests(m.loc[ix,"p"],method="fdr_bh")[1]
             m.to_csv(OUT/(name+".csv"),index=False)
-    (OUT/"summary.json").write_text(json.dumps(dict(n_2015_2025=len(df),weather_counts={v:int(df[v].notna().sum()) for v in UNITS},complete7=int(df[list(UNITS)].notna().all(axis=1).sum()),effects=len(rows),contrasts=len(contrasts),curve_points=len(curves),errors=len(errors),interpretation="Conditional associations of uploaded routes, not causal effects or population participation; no individual identifiers."),indent=2))
+    (OUT/"summary.json").write_text(json.dumps(dict(n_2015_2025=len(df),weather_counts={v:int(df[v].notna().sum()) for v in UNITS},complete7=int(df[list(UNITS)].notna().all(axis=1).sum()),effects=len(rows),contrasts=len(contrasts),curve_points=len(curves),errors=len(errors),skips=len(skips),interpretation="Conditional associations of uploaded routes, not causal effects or population participation; no individual identifiers."),indent=2))
 if __name__=="__main__": main()
