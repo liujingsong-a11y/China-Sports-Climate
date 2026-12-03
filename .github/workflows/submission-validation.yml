@@ -180,7 +180,7 @@ jobs:
           retention-days: 14
       - name: Estimate weather effects and sport contrasts
         if: always()
-        run: timeout --kill-after=30s 50m python analysis/expanded_weather_models.py
+        run: timeout --kill-after=30s 65m python analysis/submission_validation.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
