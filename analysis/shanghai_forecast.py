@@ -13,7 +13,7 @@ with ThreadPoolExecutor(max_workers=8) as pool:
 p=p.dropna().query("0 <= steps <= 100000")
 p=p[~p.duplicated(["id","date"],keep=False)]
 p=p[p.date.between("2021-01-01","2023-12-31")]
-p.groupby("date").steps.agg(["count","mean","median"]).to_csv(out/"daily_steps_aggregate.csv")
+p.groupby("date").steps.agg(["count","mean","median"]).query("count >= 10").to_csv(out/"daily_steps_aggregate.csv")
 print("HPA",len(files),p.id.nunique(),len(p),p.date.nunique(),flush=True)
 # Historical archived forecast runs, not reconstructed from observations.
 # Open-Meteo previous-runs data coverage must be checked; use GFS model explicitly.
@@ -23,15 +23,39 @@ common=dict(latitude=31.23,longitude=121.47,start_date="2021-01-01",end_date="20
 a=get("https://archive-api.open-meteo.com/v1/archive",{**common,"daily":"precipitation_sum,temperature_2m_mean,wind_speed_10m_max","models":"era5"})
 w=pd.DataFrame(a["daily"]).rename(columns={"time":"date","precipitation_sum":"actual","temperature_2m_mean":"temp","wind_speed_10m_max":"wind"})
 w.to_csv(out/"actual_era5.csv",index=False)
-# Previous-runs API uses fixed lead time rather than a fixed issuance time.
-# Fetch in yearly chunks; unsupported years must fail explicitly.
-frames=[]
-for year in (2021,2022,2023):
-    f=get("https://previous-runs-api.open-meteo.com/v1/forecast",{**common,"start_date":f"{year}-01-01","end_date":f"{year}-12-31","hourly":"precipitation_previous_day1","models":"gfs_seamless"})
-    h=pd.DataFrame(f["hourly"])
-    h["date"]=pd.to_datetime(h.time).dt.date.astype(str)
-    frames.append(h.groupby("date").precipitation_previous_day1.agg(lambda x:x.sum(min_count=24)).rename("forecast").reset_index())
-f=pd.concat(frames)
+# GFS fixed prior-day 12 UTC initialization (20:00 China time).
+# Target local daytime 08:00-20:00: UTC 00-12, leads 12-24h.
+# Extract two six-hour APCP messages by byte range, never full global files.
+from eccodes import codes_new_from_message,codes_grib_find_nearest,codes_release
+def fetch_precip(date,lead):
+    init=(pd.Timestamp(date)-pd.Timedelta(days=1)).strftime("%Y%m%d")
+    url=f"https://noaa-gfs-bdp-pds.s3.amazonaws.com/gfs.{init}/12/atmos/gfs.t12z.pgrb2.0p25.f{lead:03d}"
+    r=requests.get(url+".idx",timeout=30); r.raise_for_status()
+    lines=r.text.strip().splitlines()
+    for i,line in enumerate(lines[:-1]):
+        if f":APCP:surface:{lead-6}-{lead} hour acc fcst:" in line:
+            start=int(line.split(":")[1]); end=int(lines[i+1].split(":")[1])-1
+            g=requests.get(url,headers={"Range":f"bytes={start}-{end}"},timeout=60)
+            if g.status_code!=206: raise ValueError("Byte range not honored")
+            h=codes_new_from_message(g.content)
+            try: return float(codes_grib_find_nearest(h,31.23,121.47)[0]["value"])
+            finally: codes_release(h)
+    raise ValueError("Six-hour APCP message missing")
+def day_forecast(date):
+    for attempt in range(3):
+        try: return (date,fetch_precip(date,18)+fetch_precip(date,24),"ok")
+        except Exception as e: error=str(e)
+    return (date,np.nan,error)
+dates=pd.date_range("2021-01-02","2023-12-31").strftime("%Y-%m-%d")
+with ThreadPoolExecutor(max_workers=12) as pool:
+    f=pd.DataFrame(list(pool.map(day_forecast,dates)),columns=["date","forecast","status"])
+f.to_csv(out/"gfs_download_audit.csv",index=False)
+# Compare same local hours, using ERA5 hourly precipitation ending at 09:00 through 20:00.
+a=get("https://archive-api.open-meteo.com/v1/archive",{**common,"hourly":"precipitation,temperature_2m,wind_speed_10m","models":"era5"})
+h=pd.DataFrame(a["hourly"]); ts=pd.to_datetime(h.time); h["date"]=ts.dt.strftime("%Y-%m-%d")
+h=h[ts.dt.hour.between(9,20)]
+w=h.groupby("date").agg(actual=("precipitation",lambda x:x.sum(min_count=12)),temp=("temperature_2m","mean"),wind=("wind_speed_10m","mean")).reset_index()
+f=f.drop(columns="status")
 w=w.merge(f,on="date",validate="one_to_one").dropna()
 w.to_csv(out/"weather_matched.csv",index=False)
 w.date=pd.to_datetime(w.date)
