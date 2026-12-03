@@ -1,0 +1,29 @@
+name: Shanghai hourly wind chill and behavioral resilience
+on:
+  push:
+    paths:
+      - 'analysis/shanghai_hourly_resilience.py'
+      - '.github/workflows/shanghai-hourly-resilience.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      OPENBLAS_NUM_THREADS: '2'
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests pandas numpy statsmodels
+      - run: python -u analysis/shanghai_hourly_resilience.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shanghai-hourly-resilience-results
+          path: hourly-resilience-results/
+          if-no-files-found: warn
