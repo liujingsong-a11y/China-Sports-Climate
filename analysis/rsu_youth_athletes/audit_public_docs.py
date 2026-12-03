@@ -1,51 +1,57 @@
-"""Audit the public documentation only; never request restricted records."""
-import csv
-import hashlib
-import io
-import json
+"""Public codebook audit, no participant data downloads."""
+import csv, hashlib, io, json, re
 from pathlib import Path
 from urllib.request import Request, urlopen
+from urllib.parse import urlencode
 
-BASE = "https://dataverse.rsu.lv/api/access/datafile/"
-PUBLIC_DOCS = {
-    2002: ("mvc_rom_codebook", "tab"),
-    1997: ("physiology_codebook", "tab"),
-    2000: ("psychology_codebook", "txt"),
-    1998: ("eurofit_codebook", "tab"),
-    1988: ("readme", "txt"),
-}
-MAX_BYTES = 2_000_000
-
+ROOT = "https://dataverse.rsu.lv"
+DOI = "doi:10.48510/FK2/QWX8UM"
+IDS = {2002:"mvc_rom",1997:"physiology",2000:"psychology",1998:"eurofit",1988:"readme"}
+EXPECTED = {"mvc_rom":111,"physiology":255,"psychology":47,"eurofit":19}
+def fetch(url):
+    with urlopen(Request(url,headers={"User-Agent":"Academic metadata audit/2.0"}),timeout=40) as r:
+        raw=r.read(2_000_001)
+        if not raw or len(raw)>2_000_000 or "html" in r.headers.get("Content-Type","").lower():
+            raise ValueError("Unexpected response")
+        return raw
+def decode(raw):
+    for enc in ("utf-8-sig","cp1252","cp1257"):
+        try: return raw.decode(enc),enc
+        except UnicodeDecodeError: pass
+    raise ValueError("Unknown encoding")
 def main():
-    out = Path("rsu_public_audit")
-    out.mkdir(exist_ok=True)
-    report = {"doi": "10.48510/FK2/QWX8UM", "scope": "public documentation only", "participant_data_analyzed": False, "documents": []}
-    for fid, (name, ext) in PUBLIC_DOCS.items():
-        item = {"id": fid, "name": name}
+    out=Path("rsu_public_audit");out.mkdir(exist_ok=True)
+    report={"doi":DOI,"participant_data_analyzed":False,"documents":[]}
+    meta=json.loads(fetch(ROOT+"/api/datasets/:persistentId/?"+urlencode({"persistentId":DOI})))["data"]["latestVersion"]
+    files={f["dataFile"]["id"]:f for f in meta["files"]}
+    report["inventory"]=[{"id":i,"label":f.get("label"),"restricted":f.get("restricted"),"variables":f["dataFile"].get("varCount"),"cases":f["dataFile"].get("caseCount")} for i,f in files.items()]
+    for fid,name in IDS.items():
+        item={"id":fid,"name":name}
         try:
-            with urlopen(Request(BASE + str(fid), headers={"User-Agent": "Academic metadata audit/1.0"}), timeout=45) as r:
-                raw = r.read(MAX_BYTES + 1)
-                if r.status != 200 or len(raw) > MAX_BYTES or not raw:
-                    raise ValueError("Unexpected response size/status")
-                if "html" in r.headers.get("Content-Type", "").lower() or raw.lstrip().lower().startswith((b"<!doctype html", b"<html")):
-                    raise ValueError("HTML response rather than public document")
-            text = raw.decode("utf-8-sig")
-            item.update(status="downloaded", bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
-            if ext == "tab":
-                rows = list(csv.reader(io.StringIO(text), delimiter="\t"))
-                if not rows or len(rows[0]) < 2:
-                    raise ValueError("Not a valid tabular codebook")
-                item.update(header=rows[0], rows=len(rows)-1, ragged_rows=sum(len(row)!=len(rows[0]) for row in rows[1:]))
+            f=files[fid]
+            if f.get("restricted") is not False or not re.search(r"codebook|dictionary|readme|description",f.get("label",""),re.I):
+                raise ValueError("Public documentation status not confirmed: "+str(f.get("label")))
+            raw=fetch(ROOT+"/api/access/datafile/"+str(fid))
+            txt,enc=decode(raw)
+            item.update(status="downloaded",filename=f.get("label"),bytes=len(raw),encoding=enc,sha256=hashlib.sha256(raw).hexdigest())
+            (out/(name+".txt")).write_text(txt,encoding="utf-8")
+            if name=="readme":
+                item["lines"]=len(txt.splitlines())
+                item["ethics_access_lines"]=[s.strip() for s in txt.splitlines() if re.search(r"ethic|consent|embargo|access|approval|longitudinal|cross.section|identifier",s,re.I)][:30]
             else:
-                item["lines"] = len(text.splitlines())
-            (out / (name + "." + ext)).write_bytes(raw)
+                rows=list(csv.reader(io.StringIO(txt),delimiter="\t"))
+                if rows and len(rows[0])>1:
+                    idx=next((i for i,v in enumerate(rows[0]) if re.sub(r"[^a-z]","",v.lower()) in ("variablename","variable","name")),0)
+                    names=[r[idx].strip() for r in rows[1:] if len(r)>idx and r[idx].strip()]
+                    item.update(header=rows[0],parsed_rows=len(rows)-1,unique_names=len(set(names)),duplicate_names=sorted({n for n in names if names.count(n)>1}),ragged_rows=sum(len(r)!=len(rows[0]) for r in rows[1:]),variable_names=list(dict.fromkeys(names)),expected_source_columns=EXPECTED[name])
+                    item["count_mismatch"]=len(set(names))!=EXPECTED[name]
+                else:
+                    item["format"]="unstructured text"
+                    item["preview"]=txt[:5000]
         except Exception as exc:
-            item.update(status="failed", error=str(exc))
+            item.update(status="failed",error=str(exc))
         report["documents"].append(item)
-    (out / "audit.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(json.dumps(report, ensure_ascii=False, indent=2))
-    if any(x["status"] != "downloaded" for x in report["documents"]):
-        raise SystemExit(1)
-
-if __name__ == "__main__":
-    main()
+    (out/"audit.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+    print(json.dumps(report,ensure_ascii=False,indent=2))
+    if any(i["status"]!="downloaded" for i in report["documents"]): raise SystemExit(1)
+if __name__=="__main__": main()
