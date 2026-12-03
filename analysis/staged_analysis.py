@@ -169,7 +169,11 @@ def weather(var):
     checkpoint()
     try:
         version,files=n.get_files(n.SOURCES[var],var)
-        plans=list(n.file_plan(files,var,df.year.unique()))
+        years_requested=df.year.unique()
+        if os.environ.get("SPORTS_MATCH_YEARS"):
+            lo,hi=map(int,os.environ["SPORTS_MATCH_YEARS"].split(":"))
+            years_requested=sorted(y for y in years_requested if lo<=y<=hi)
+        plans=list(n.file_plan(files,var,years_requested))
         if not plans: raise ValueError("no matching daily weather filenames/years under size cap")
         # Most recent years first: checkpoint immediately after each source file.
         plans.sort(key=lambda x:max(x[1]),reverse=True)
