@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 from linearmodels.iv import AbsorbingLS
 from statsmodels.stats.multitest import multipletests
-from scipy.stats import t as tdist
+from scipy.stats import t as tdist, f as fdist
 import staged_analysis as st
 import national_analysis as na
 
@@ -75,6 +75,28 @@ def run_nonlinear(q,vs,tag,sport,y):
         term="0 + "+" + ".join("bs("+v+",df=4,degree=3)" if x[v].nunique()>=10 else v for v in vs)
         design=dmatrix(term,x,return_type="dataframe")
         f=fit(q,y,design,q[["city_month","city_year","weekday"]])
+        # Compare spline slopes against a linear function via second derivatives
+        # of the design basis at interior grid points. Wald rank determines df.
+        for v in vs:
+            if x[v].nunique()<10: continue
+            ref=x.median().to_frame().T
+            grid=np.linspace(x[v].quantile(.10),x[v].quantile(.90),9)
+            if grid[-1]<=grid[0]: continue
+            h=(grid[-1]-grid[0])*1e-3
+            R=[]
+            for g in grid:
+                pred=[]
+                for a in (g-h,g,g+h):
+                    u=ref.copy();u[v]=a
+                    pred.append(np.asarray(build_design_matrices([design.design_info],u)[0])[0])
+                R.append(pd.Series((pred[0]-2*pred[1]+pred[2])/(h*h),index=design.columns).reindex(f.params.index).to_numpy())
+            U,S,V=np.linalg.svd(np.asarray(R),full_matrices=False)
+            rank=int((S>S[0]*1e-6).sum()) if S[0]>0 else 0
+            if rank:
+                R=V[:rank]; b=R@f.params.to_numpy(); cov=R@f.cov.to_numpy()@R.T
+                if np.linalg.matrix_rank(cov)==rank:
+                    stat=float(b@np.linalg.solve(cov,b)/rank)
+                    nonlinear_tests.append(dict(spec=tag,sport=sport,outcome=y,variable=v,n=len(q),df_num=rank,df_den=nc-1,F=stat,p=float(fdist.sf(stat,rank,nc-1))))
         for v in vs:
             ref=x.median().to_frame().T
             a=build_design_matrices([design.design_info],ref)[0]
@@ -139,5 +161,9 @@ def main():
             for spec,ix in m.groupby("spec").groups.items():
                 m.loc[ix,"p_fdr_within_spec"]=multipletests(m.loc[ix,"p"],method="fdr_bh")[1]
             m.to_csv(OUT/(name+".csv"),index=False)
+    if nonlinear_tests:
+        tests=pd.DataFrame(nonlinear_tests)
+        tests["p_fdr"]=multipletests(tests.p,method="fdr_bh")[1]
+        tests.to_csv(OUT/"nonlinear_tests.csv",index=False)
     (OUT/"summary.json").write_text(json.dumps(dict(n_2015_2025=len(df),weather_counts={v:int(df[v].notna().sum()) for v in UNITS},complete7=int(df[list(UNITS)].notna().all(axis=1).sum()),effects=len(rows),contrasts=len(contrasts),curve_points=len(curves),errors=len(errors),skips=len(skips),interpretation="Conditional associations of uploaded routes, not causal effects or population participation; no individual identifiers."),indent=2))
 if __name__=="__main__": main()
