@@ -129,11 +129,31 @@ def match_block(path,df,var,years):
             ii=np.flatnonzero(ok&(di>=start)&(di<end))
             arr=np.asarray(da.isel({ti:slice(start,end)}).values)
             vals[ii]=arr[di[ii]-start,lati[ii],loni[ii]]
-        vals=n.convert(vals,units,var)
+        # xarray already applies CF scale_factor/add_offset. Never multiply
+        # an ambiguous RH unit blindly; record the decoded range and decision.
+        audit={"field":v,"units":units,"scale_factor":da.encoding.get("scale_factor"),
+               "add_offset":da.encoding.get("add_offset"),"n_spatiotemporal_candidates":int(ok.sum())}
+        finite=vals[np.isfinite(vals)]
+        if len(finite):
+            qs=np.quantile(finite,[0,.01,.5,.95,.99,1])
+            audit["decoded_quantiles_0_1_50_95_99_100"]=[float(x) for x in qs]
+        if var=="rh" and units.strip().replace(" ","")=="100%":
+            if not len(finite): return {**audit,"n_matched":0}
+            if qs[3]>1.5 and qs[3]<=100 and qs[2]>1:
+                audit["rh_conversion"]="decoded percentage; identity"
+            elif qs[3]<=1.000001 and qs[2]>=.10 and qs[3]>=.20 and qs[0]>=0:
+                vals=100*vals
+                audit["rh_conversion"]="decoded fraction; multiplied by 100"
+            else:
+                raise ValueError("ambiguous RH 100% scale; decoded quantiles "+str(qs.tolist()))
+        else:
+            vals=n.convert(vals,units,var)
         lower,upper=n.BOUNDS[var]
-        vals[(vals<lower)|(vals>upper)|~np.isfinite(vals)]=np.nan
+        invalid=(vals<lower)|(vals>upper)
+        audit["n_out_of_physical_range"]=int(invalid.sum())
+        vals[invalid|~np.isfinite(vals)]=np.nan
         df.loc[ix,var]=vals
-        return {"field":v,"units":units,"n_matched":int(np.isfinite(vals).sum())}
+        return {**audit,"n_matched":int(np.isfinite(vals).sum())}
 def weather(var):
     base=pd.read_pickle(PRIVATE/"base.pkl")
     dest=PUBLIC/var; dest.mkdir(exist_ok=True)
