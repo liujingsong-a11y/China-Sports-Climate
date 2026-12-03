@@ -1,0 +1,242 @@
+name: Staged national sports climate analysis
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'analysis/staged_analysis.py'
+      - '.github/workflows/staged-analysis.yml'
+permissions:
+  contents: read
+concurrency:
+  group: staged-national-sports-climate
+  cancel-in-progress: false
+jobs:
+  stages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas requests xarray netCDF4 statsmodels patsy linearmodels pyhdfe
+      - name: Validate Python syntax
+        run: python -m py_compile analysis/national_analysis.py analysis/staged_analysis.py
+      - name: Stage tracks
+        shell: bash
+        run: |
+          mkdir -p staged_results/tracks
+          set +e
+          timeout --kill-after=30s 55m python analysis/staged_analysis.py tracks
+          status=$?
+          printf '{"exit_code":%s}\n' "$status" > staged_results/tracks/stage_exit.json
+          if [ -d "$RUNNER_TEMP/sports_private" ]; then
+            find "$RUNNER_TEMP/sports_private" -mindepth 1 -maxdepth 1 -type d -exec rm -rf -- {} +
+          fi
+          exit "$status"
+      - name: Publish tracks aggregate checkpoint
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staged-tracks
+          path: staged_results/tracks/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Stage tmean
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p staged_results/tmean
+          set +e
+          timeout --kill-after=30s 35m python analysis/staged_analysis.py tmean
+          status=$?
+          printf '{"exit_code":%s}\n' "$status" > staged_results/tmean/stage_exit.json
+          if [ -d "$RUNNER_TEMP/sports_private" ]; then
+            find "$RUNNER_TEMP/sports_private" -mindepth 1 -maxdepth 1 -type d -exec rm -rf -- {} +
+          fi
+          exit "$status"
+      - name: Publish tmean aggregate checkpoint
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staged-tmean
+          path: staged_results/tmean/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Stage mean_models
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p staged_results/mean_models
+          set +e
+          timeout --kill-after=30s 15m python analysis/staged_analysis.py mean_models
+          status=$?
+          printf '{"exit_code":%s}\n' "$status" > staged_results/mean_models/stage_exit.json
+          if [ -d "$RUNNER_TEMP/sports_private" ]; then
+            find "$RUNNER_TEMP/sports_private" -mindepth 1 -maxdepth 1 -type d -exec rm -rf -- {} +
+          fi
+          exit "$status"
+      - name: Publish mean_models aggregate checkpoint
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staged-mean_models
+          path: staged_results/mean_models/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Stage tmax
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p staged_results/tmax
+          set +e
+          timeout --kill-after=30s 30m python analysis/staged_analysis.py tmax
+          status=$?
+          printf '{"exit_code":%s}\n' "$status" > staged_results/tmax/stage_exit.json
+          if [ -d "$RUNNER_TEMP/sports_private" ]; then
+            find "$RUNNER_TEMP/sports_private" -mindepth 1 -maxdepth 1 -type d -exec rm -rf -- {} +
+          fi
+          exit "$status"
+      - name: Publish tmax aggregate checkpoint
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staged-tmax
+          path: staged_results/tmax/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Stage tmin
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p staged_results/tmin
+          set +e
+          timeout --kill-after=30s 30m python analysis/staged_analysis.py tmin
+          status=$?
+          printf '{"exit_code":%s}\n' "$status" > staged_results/tmin/stage_exit.json
+          if [ -d "$RUNNER_TEMP/sports_private" ]; then
+            find "$RUNNER_TEMP/sports_private" -mindepth 1 -maxdepth 1 -type d -exec rm -rf -- {} +
+          fi
+          exit "$status"
+      - name: Publish tmin aggregate checkpoint
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staged-tmin
+          path: staged_results/tmin/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Stage prec
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p staged_results/prec
+          set +e
+          timeout --kill-after=30s 40m python analysis/staged_analysis.py prec
+          status=$?
+          printf '{"exit_code":%s}\n' "$status" > staged_results/prec/stage_exit.json
+          if [ -d "$RUNNER_TEMP/sports_private" ]; then
+            find "$RUNNER_TEMP/sports_private" -mindepth 1 -maxdepth 1 -type d -exec rm -rf -- {} +
+          fi
+          exit "$status"
+      - name: Publish prec aggregate checkpoint
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staged-prec
+          path: staged_results/prec/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Stage rh
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p staged_results/rh
+          set +e
+          timeout --kill-after=30s 35m python analysis/staged_analysis.py rh
+          status=$?
+          printf '{"exit_code":%s}\n' "$status" > staged_results/rh/stage_exit.json
+          if [ -d "$RUNNER_TEMP/sports_private" ]; then
+            find "$RUNNER_TEMP/sports_private" -mindepth 1 -maxdepth 1 -type d -exec rm -rf -- {} +
+          fi
+          exit "$status"
+      - name: Publish rh aggregate checkpoint
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staged-rh
+          path: staged_results/rh/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Stage ssd
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p staged_results/ssd
+          set +e
+          timeout --kill-after=30s 30m python analysis/staged_analysis.py ssd
+          status=$?
+          printf '{"exit_code":%s}\n' "$status" > staged_results/ssd/stage_exit.json
+          if [ -d "$RUNNER_TEMP/sports_private" ]; then
+            find "$RUNNER_TEMP/sports_private" -mindepth 1 -maxdepth 1 -type d -exec rm -rf -- {} +
+          fi
+          exit "$status"
+      - name: Publish ssd aggregate checkpoint
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staged-ssd
+          path: staged_results/ssd/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Stage wind
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p staged_results/wind
+          set +e
+          timeout --kill-after=30s 30m python analysis/staged_analysis.py wind
+          status=$?
+          printf '{"exit_code":%s}\n' "$status" > staged_results/wind/stage_exit.json
+          if [ -d "$RUNNER_TEMP/sports_private" ]; then
+            find "$RUNNER_TEMP/sports_private" -mindepth 1 -maxdepth 1 -type d -exec rm -rf -- {} +
+          fi
+          exit "$status"
+      - name: Publish wind aggregate checkpoint
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staged-wind
+          path: staged_results/wind/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Stage final_models
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p staged_results/final_models
+          set +e
+          timeout --kill-after=30s 20m python analysis/staged_analysis.py final_models
+          status=$?
+          printf '{"exit_code":%s}\n' "$status" > staged_results/final_models/stage_exit.json
+          if [ -d "$RUNNER_TEMP/sports_private" ]; then
+            find "$RUNNER_TEMP/sports_private" -mindepth 1 -maxdepth 1 -type d -exec rm -rf -- {} +
+          fi
+          exit "$status"
+      - name: Publish final_models aggregate checkpoint
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: staged-final_models
+          path: staged_results/final_models/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Remove all private intermediates
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/sports_private"
