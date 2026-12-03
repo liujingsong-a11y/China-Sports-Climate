@@ -1,0 +1,28 @@
+name: Lanzhou climate pilot
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'analysis/lanzhou_pilot.py'
+      - '.github/workflows/lanzhou-pilot.yml'
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas requests xarray netCDF4 statsmodels
+      - run: python analysis/lanzhou_pilot.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: aggregate-pilot-results
+          path: results/
+          if-no-files-found: warn
+          retention-days: 14
