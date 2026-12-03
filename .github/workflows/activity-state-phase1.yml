@@ -1,0 +1,30 @@
+name: Activity state transitions and recovery phase 1
+on:
+  push:
+    paths:
+      - 'analysis/activity_state_phase1.py'
+      - '.github/workflows/activity-state-phase1.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      OPENBLAS_NUM_THREADS: '2'
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests pandas numpy scipy statsmodels scikit-learn hmmlearn
+      - run: python -m py_compile analysis/activity_state_phase1.py
+      - run: python -u analysis/activity_state_phase1.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: activity-state-phase1-results
+          path: activity-state-results/
+          if-no-files-found: warn
