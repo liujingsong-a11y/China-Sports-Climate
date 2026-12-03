@@ -182,7 +182,7 @@ def scores(y,pr):
 for h in (7,14):
     label='y'+str(h)
     u=t.dropna(subset=cols+extra+[label]).copy()
-    for name,tr,te in [('pre_to_post',u[u.period.eq('pre')],u[u.period.eq('post')]),('unseen_to_post',u[u.period.eq('pre')&~u.holdout],u[u.period.eq('post')&u.holdout]),('2018_to_2019',u[u.date.dt.year.eq(2018)],u[u.date.dt.year.eq(2019)])]:
+    for name,tr,te in [('pre_to_post',u[u.period.eq('pre')],u[u.period.eq('post')]),('unseen_to_post',u[u.period.eq('pre')&~u.holdout],u[u.period.eq('post')&u.holdout]),('2018_to_2019',u[u.date.dt.year.eq(2018)&(u.date+pd.to_timedelta(h,unit='D')).dt.year.eq(2018)],u[u.date.dt.year.eq(2019)])]:
         y=te[label].astype(int).to_numpy(); yt=tr[label].astype(int)
         if len(np.unique(y))<2 or yt.nunique()<2 or te.id.nunique()<5:continue
         preds={}
