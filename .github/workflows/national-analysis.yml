@@ -1,0 +1,34 @@
+name: National sports climate analysis
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'analysis/national_analysis.py'
+      - '.github/workflows/national-analysis.yml'
+permissions:
+  contents: read
+concurrency:
+  group: national-sports-climate
+  cancel-in-progress: false
+jobs:
+  nationwide:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas requests xarray netCDF4 statsmodels patsy linearmodels pyhdfe
+      - run: python analysis/national_analysis.py
+        env:
+          OPENBLAS_NUM_THREADS: '2'
+          OMP_NUM_THREADS: '2'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: aggregate-national-results
+          path: national_results/
+          if-no-files-found: warn
+          retention-days: 14
