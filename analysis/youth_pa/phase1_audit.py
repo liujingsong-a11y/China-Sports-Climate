@@ -37,8 +37,28 @@ idc=col(meta,["participant_id","participant id","ID","编号","学生编号","�
 agec=col(meta,["age","age (years)","age (y)","年龄"])
 gradec=col(meta,["grade","grade level","年级"])
 sexc=col(meta,["gender","sex","性别"])
+# Inspect schema without printing participant values.
+if not idc or not agec:
+    with zipfile.ZipFile(p) as z:
+        book=pd.ExcelFile(z.open(ns[0]))
+        for sheet in book.sheet_names:
+            for header in range(4):
+                candidate=pd.read_excel(book,sheet_name=sheet,header=header)
+                ci=col(candidate,["participant_id","participant id","ID","编号","学生编号","序号","subject id","student id","No.","学生ID","受试者编号","被试编号","Participant","Participant number","Student number","ID number","受试者ID"])
+                ca=col(candidate,["age","age (years)","age (y)","年龄","年龄（岁）","年龄(岁)","Age(year)","Age(yrs)","Age (years old)","Age (year)","Age (yrs.)"])
+                if ci is not None and ca is not None:
+                    meta=candidate; idc=ci; agec=ca
+                    gradec=col(meta,["grade","grade level","年级"])
+                    sexc=col(meta,["gender","sex","性别"])
+                    break
+            if idc is not None and agec is not None: break
+audit["participant_shape"]=list(meta.shape)
+audit["participant_columns"]=list(map(str,meta.columns))
 audit["mapped_columns"]={"id":idc,"age":agec,"grade":gradec,"sex":sexc}
-def save(): (OUT/"audit.json").write_text(json.dumps(audit,ensure_ascii=False,indent=2,default=str))
+print("PARTICIPANT_SCHEMA", json.dumps(audit,ensure_ascii=False,default=str),flush=True)
+def save():
+    (OUT/"audit.json").write_text(json.dumps(audit,ensure_ascii=False,indent=2,default=str))
+    print("AUDIT",json.dumps(audit,ensure_ascii=False,default=str),flush=True)
 save()
 if not idc or not agec: raise RuntimeError("Participant schema requires review")
 meta=meta.dropna(subset=[idc,agec]).copy()
@@ -71,6 +91,7 @@ for name in ["Physical activity intensity data (10s).zip","Physical activity int
             if len(v):
                 rows.append({"pid":key[0],"activity":key[1],"source":name,"met":v.mean(),"n_values":len(v)})
     save()
+    print("MET_SCHEMA",json.dumps(audit[name],ensure_ascii=False,default=str),flush=True)
 m=pd.DataFrame(rows)
 if m.empty: raise RuntimeError("MET schema requires review")
 assert not m.duplicated(["pid","activity","source"]).any()
