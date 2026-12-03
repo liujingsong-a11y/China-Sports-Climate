@@ -1,0 +1,29 @@
+name: Shanghai behavioral rigidity mechanism validation
+on:
+  push:
+    paths:
+      - 'analysis/shanghai_rigidity_validation.py'
+      - '.github/workflows/shanghai-rigidity-validation.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      OPENBLAS_NUM_THREADS: '2'
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests pandas numpy statsmodels
+      - run: python -u analysis/shanghai_rigidity_validation.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shanghai-rigidity-validation-results
+          path: rigidity-validation-results/
+          if-no-files-found: warn
