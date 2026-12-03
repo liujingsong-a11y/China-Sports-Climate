@@ -1,0 +1,29 @@
+name: NEMAR nm000996 fNIRS audit
+on:
+  push:
+    branches: ['research/nm000996-fnirs']
+    paths:
+      - 'research/nm000996/**'
+      - '.github/workflows/nm000996.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy==2.2.6 pandas==2.2.3 scipy==1.15.3 h5py==3.13.0 statsmodels==0.14.4
+      - run: python -m py_compile research/nm000996/analyze.py
+      - run: python research/nm000996/analyze.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nm000996-audit
+          path: results/nm000996/
+          if-no-files-found: warn
+          retention-days: 30
