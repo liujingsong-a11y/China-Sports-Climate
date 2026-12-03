@@ -44,13 +44,27 @@ jobs:
         run: |
           python - <<'PY'
           import itertools, json
+          from collections import Counter
           import numpy as np
           import pandas as pd
           from scipy.stats import spearmanr
           keys=['SEQN','PAXDAYM','PAXDAYWM']
           mins=[f'min_{i:04d}' for i in range(1,1441)]
           names=['scsslsteps','scrfsteps','PAXPREDM','PAXFLGSM']
-          readers=[pd.read_csv(f'data/csv/nhanes_1440_{n}.csv.xz',chunksize=256,low_memory=False) for n in names]
+          readers=[pd.read_csv(f'data/csv/nhanes_1440_{n}.csv.xz',chunksize=256,low_memory=False,**({'dtype':str,'keep_default_na':False} if n=='PAXFLGSM' else {})) for n in names]
+          flag_counts=Counter()
+          # Audit full source vocabulary before deciding how to interpret abbreviated logical values.
+          for chunk in pd.read_csv('data/csv/nhanes_1440_PAXFLGSM.csv.xz',chunksize=512,dtype=str,keep_default_na=False):
+              vals,counts=np.unique(chunk[mins].to_numpy(dtype=str),return_counts=True)
+              flag_counts.update({str(v).strip().lower():int(n) for v,n in zip(vals,counts)})
+          print('FLAG_VOCABULARY',dict(flag_counts),flush=True)
+          clean=['false','0','0.0']
+          logical=set(clean+['true','1','1.0','t','f','','nan','<na>','na','none','null'])
+          if set(flag_counts).issubset(logical) and 't' in flag_counts:
+              clean.append('f')
+          elif not set(flag_counts).issubset(logical):
+              print('Nonstandard flags excluded; no abbreviated F accepted',flush=True)
+          assert any(flag_counts.get(k,0)>0 for k in clean),'No explicitly unflagged values; inspect vocabulary'
           rows=[]
           seen=set()
           ids=set()
@@ -59,7 +73,7 @@ jobs:
           for blocks in itertools.zip_longest(*readers):
               assert all(x is not None for x in blocks),'unequal row counts'
               a,b,w,f=blocks
-              assert all(a[keys].equals(x[keys]) for x in [b,w,f]),'unaligned source rows'
+              assert all(a[keys].astype(str).equals(x[keys].astype(str)) for x in [b,w,f]),'unaligned source rows'
               assert all(set(mins).issubset(x.columns) for x in blocks),'missing minute fields'
               for k in a[keys[:2]].itertuples(index=False,name=None):
                   assert k not in seen,('duplicate day',k)
@@ -69,9 +83,8 @@ jobs:
               av=a[mins].to_numpy(dtype=float)
               bv=b[mins].to_numpy(dtype=float)
               wear=w[mins].to_numpy(dtype=float)
-              flags=f[mins].astype(str).apply(lambda c:c.str.strip().str.lower()).to_numpy()
-              assert np.isin(flags,['true','false','0','1','0.0','1.0','nan','<na>','na']).all(),'unexpected flag coding'
-              good=(wear==1)&np.isin(flags,['false','0','0.0'])&np.isfinite(av)&np.isfinite(bv)&(av>=0)&(bv>=0)
+              flags=np.char.lower(np.char.strip(f[mins].to_numpy(dtype=str)))
+              good=(wear==1)&np.isin(flags,clean)&np.isfinite(av)&np.isfinite(bv)&(av>=0)&(bv>=0)
               valid=(good.sum(1)>=600)&a.PAXDAYM.between(2,8).to_numpy()
               n_valid+=int(valid.sum())
               for i in np.flatnonzero(valid):
@@ -85,7 +98,7 @@ jobs:
                           starts=np.flatnonzero(edges==1); ends=np.flatnonzero(edges==-1)
                           dur=ends-starts
                           # Exclude bouts touching missing or nonwake minutes from duration statistics.
-                          complete=np.array([(s>0 and e<1440 and g[s-1] and g[e]) for s,e in zip(starts,ends)],dtype=bool)
+                          complete=(starts>0)&(ends<1440)&g[np.maximum(starts-1,0)]&g[np.minimum(ends,1439)]
                           d=dur[complete]
                           adjacent=g[:-1]&g[1:]
                           denom=(act[:-1]&adjacent).sum()
@@ -105,7 +118,7 @@ jobs:
           for lab in ['ssl','rf']:
               g=day.groupby('SEQN')[lab+'_steps']
               person[lab+'_daily_cv']=g.std()/g.mean().replace(0,np.nan)
-          summary={'source_rows':n_rows,'source_people':len(ids),'valid_days_before_person_filter':n_valid,'eligible_people':len(person),'eligible_days':len(day),'metrics':{},'paired_spearman':{}}
+          summary={'flag_counts':dict(flag_counts),'accepted_clean_flags':clean,'source_rows':n_rows,'source_people':len(ids),'valid_days_before_person_filter':n_valid,'eligible_people':len(person),'eligible_days':len(day),'metrics':{},'paired_spearman':{}}
           for c in person:
               x=person[c].dropna()
               summary['metrics'][c]={'n':len(x),'median':float(x.median()),'q25':float(x.quantile(.25)),'q75':float(x.quantile(.75))}
@@ -114,7 +127,11 @@ jobs:
               paired=person[[c,other]].dropna()
               summary['paired_spearman'][c]={'n':len(paired),'rho':float(spearmanr(paired[c],paired[other]).statistic)}
           # Exploratory unweighted estimates, not nationally representative.
-          out=json.dumps(summary,indent=2,allow_nan=False)
+          def safe(x):
+              if isinstance(x,dict): return {k:safe(v) for k,v in x.items()}
+              if isinstance(x,float) and not np.isfinite(x): return None
+              return x
+          out=json.dumps(safe(summary),indent=2,allow_nan=False)
           open('results/summary.json','w').write(out)
           print(out)
           PY
