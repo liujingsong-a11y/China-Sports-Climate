@@ -80,7 +80,7 @@ def build(w):
             # Fixed as-of baseline: target does not adapt to future low activity.
             count=(future<t.baseline.to_numpy()[:,None]*.75).sum(axis=1)
             t['y'+str(h)]=np.where(valid,count>=int(np.ceil(h/2)),np.nan)
-            t.loc[t.period.ne(t.period.shift(-h)),'y'+str(h)']=np.nan
+            t.loc[t.period.ne(t.period.shift(-h)),'y'+str(h)]=np.nan
         a.append(t.reset_index())
     return pd.concat(a,ignore_index=True)
 def save(x,name):
