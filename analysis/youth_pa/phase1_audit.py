@@ -70,18 +70,48 @@ audit["participants"]=len(meta); audit["age_summary"]=meta.age.describe().to_dic
 audit["sex_counts"]=meta.sex.value_counts().to_dict()
 save()
 ids=set(meta.pid)
+def canon(s):
+    return re.sub(r"[^a-z0-9]","",idnorm(s))
+def key_numeric(s):
+    # Accept only a single numeric identifier and an optional alphabetic prefix.
+    m=re.fullmatch(r"(?:[a-z]+)?0*(\d+)",canon(s))
+    return str(int(m.group(1))) if m else None
+def mapping_for_archive(ns):
+    global active_mapping, pid_index, activity_index
+    active_mapping={}; pid_index=None; activity_index=None
+    paths=[pathlib.PurePosixPath(n).parts for n in ns]
+    if not paths: return
+    candidates=[]
+    for i in [-3,-2]:
+        if min(map(len,paths))<abs(i): continue
+        values=set(p[i] for p in paths)
+        for label,func in [("exact",idnorm),("normalized",canon),("numeric",key_numeric)]:
+            lookup={func(x):x for x in ids if func(x) is not None}
+            if len(lookup)!=len(ids): continue
+            match={v:lookup[func(v)] for v in values if func(v) in lookup}
+            if len(set(match.values()))!=len(match): continue
+            covered=sum(p[i] in match for p in paths)
+            other=-2 if i==-3 else -3
+            nactivities=len(set(p[other] for p in paths))
+            candidates.append((covered,len(match),i,other,label,match,nactivities))
+    print("PATH_SCHEMA",json.dumps({"levels":[{"index":i,"unique":len(set(p[i] for p in paths)),"examples":list(dict.fromkeys(re.sub(r"\\d","D",p[i]) for p in paths))[:6]} for i in [-3,-2]],"candidate_counts":[[a,b,i,j,l,k] for a,b,i,j,l,m,k in candidates],"id_shapes":list(dict.fromkeys(re.sub(r"\\d","D",x) for x in sorted(ids)))[:8]},ensure_ascii=False),flush=True)
+    good=[x for x in candidates if x[0]==len(paths) and x[1]==125 and x[6]==13]
+    if not good: return
+    best=good[0]
+    if any(x[2]!=best[2] or x[5]!=best[5] for x in good): raise RuntimeError("Ambiguous archive mapping")
+    _,_,pid_index,activity_index,label,active_mapping,_=best
+    print("MAPPING_ACCEPTED",label,pid_index,activity_index,flush=True)
 def resolve(n):
-    parts=pathlib.PurePosixPath(n).parts[:-1]
-    # Published hierarchy is participant/activity/file.
-    if len(parts)<2: return None
-    pid=idnorm(parts[-2])
-    if pid not in ids: return None
-    return pid,norm(parts[-1])
+    if pid_index is None: return None
+    p=pathlib.PurePosixPath(n).parts
+    if p[pid_index] not in active_mapping: return None
+    return active_mapping[p[pid_index]],norm(p[activity_index])
 rows=[]
 for name in ["Physical activity intensity data (10s).zip","Physical activity intensity data.zip"]:
     p=download(name,FILES[name])
     with zipfile.ZipFile(p) as z:
         ns=members(z,".xlsx")
+        mapping_for_archive(ns)
         print("ARCHIVE_STRUCTURE",name,"xlsx",len(ns),"matched_paths",sum(resolve(n) is not None for n in ns),flush=True)
         audit[name]={"files":len(ns),"path_depths":pd.Series([len(pathlib.PurePosixPath(n).parts) for n in ns]).value_counts().to_dict(),"column_examples":[],"matched":0,"unmapped":0}
         for n in ns:
@@ -101,6 +131,7 @@ assert not m.duplicated(["pid","activity","source"]).any()
 m=m.merge(meta[["pid","age","sex"]],on="pid",validate="many_to_one")
 for source,g in m.groupby("source"):
     label="10s" if "(10s)" in source else "raw"
+    audit[label+"_excluded_task_means"]=int((~g.met.between(0,40)).sum())
     g=g[g.met.between(0,40)].copy()
     audit[label+"_analysis"]={"participants":g.pid.nunique(),"tasks":len(g),"activities":g.activity.nunique()}
     g.groupby("activity").agg(n=("met","size"),mean=("met","mean"),sd=("met","std")).to_csv(OUT/("met_activity_"+label+".csv"))
@@ -117,6 +148,7 @@ for source,g in m.groupby("source"):
 p=download("Accelerometry data.zip",FILES["Accelerometry data.zip"])
 with zipfile.ZipFile(p) as z:
     ns=members(z,".txt")
+    mapping_for_archive(ns)
     audit["accelerometry"]={"files":len(ns),"matched":sum(resolve(n) is not None for n in ns),"sites":pd.Series([pathlib.PurePosixPath(n).stem for n in ns]).value_counts().to_dict()}
     # only header; no participant-level data emitted
     audit["accelerometry"]["damaged_count"]=sum("damaged" in n.lower() for n in ns)
