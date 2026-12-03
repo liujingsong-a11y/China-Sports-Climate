@@ -78,14 +78,24 @@ def panels(minsteps=1,maxsteps=100000):
     return pd.concat(items,ignore_index=True)
 def factor(x):return pd.factorize(x,sort=False)[0]
 def absorb(A,codes):
-    A=A.copy()
-    for _ in range(500):
-        old=A.copy()
-        for c in codes:
-            n=np.bincount(c)
-            for j in range(A.shape[1]):A[:,j]-=np.bincount(c,weights=A[:,j])[c]/n[c]
-        if np.max(abs(A-old))<1e-8:return A
-    raise ValueError("demeaning convergence")
+    # Sparse dummy least squares, avoids slow alternating projections in sparse panels.
+    from scipy.sparse import csr_matrix, hstack
+    from scipy.sparse.linalg import lsmr
+    n=len(A)
+    mats=[]
+    for c in codes:
+        count=np.bincount(c)
+        mats.append(csr_matrix((1/np.sqrt(count[c]),(np.arange(n),c)),shape=(n,len(count))))
+    D=hstack(mats,format="csr")
+    B=np.empty_like(A,dtype=float)
+    for j in range(A.shape[1]):
+        v=A[:,j].astype(float)
+        scale=max(np.linalg.norm(v),1.)
+        sol=lsmr(D,v/scale,atol=1e-12,btol=1e-12,maxiter=10000)
+        B[:,j]=v-D@sol[0]*scale
+        if np.linalg.norm(D.T@B[:,j])>1e-7*scale:
+            raise ValueError("FE residual orthogonality failure")
+    return B
 rows=[];samples=[]
 def fit(z,h,label,conc="conc_dev",fe="year",offset=None):
     z=z.copy()
