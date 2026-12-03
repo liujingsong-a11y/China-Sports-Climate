@@ -1,0 +1,26 @@
+name: Shanghai weather forecast and physical activity
+on:
+  push:
+    paths:
+      - 'analysis/shanghai_forecast.py'
+      - '.github/workflows/shanghai-forecast.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests pandas numpy statsmodels
+      - run: python -u analysis/shanghai_forecast.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shanghai-forecast-results
+          path: shanghai-results/
+          if-no-files-found: warn
