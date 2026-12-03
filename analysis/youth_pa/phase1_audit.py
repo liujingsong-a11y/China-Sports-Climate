@@ -33,7 +33,7 @@ with zipfile.ZipFile(p) as z:
     meta=pd.read_excel(z.open(ns[0]))
 audit["participant_shape"]=list(meta.shape)
 audit["participant_columns"]=list(map(str,meta.columns))
-idc=col(meta,["participant_id","participant id","ID","编号","学生编号","序号","subject id","student id","No."])
+idc=col(meta,["Participand ID","participant_id","participant id","ID","编号","学生编号","序号","subject id","student id","No."])
 agec=col(meta,["age","age (years)","age (y)","年龄"])
 gradec=col(meta,["grade","grade level","年级"])
 sexc=col(meta,["gender","sex","性别"])
@@ -44,7 +44,7 @@ if not idc or not agec:
         for sheet in book.sheet_names:
             for header in range(4):
                 candidate=pd.read_excel(book,sheet_name=sheet,header=header)
-                ci=col(candidate,["participant_id","participant id","ID","编号","学生编号","序号","subject id","student id","No.","学生ID","受试者编号","被试编号","Participant","Participant number","Student number","ID number","受试者ID"])
+                ci=col(candidate,["Participand ID","participant_id","participant id","ID","编号","学生编号","序号","subject id","student id","No.","学生ID","受试者编号","被试编号","Participant","Participant number","Student number","ID number","受试者ID"])
                 ca=col(candidate,["age","age (years)","age (y)","年龄","年龄（岁）","年龄(岁)","Age(year)","Age(yrs)","Age (years old)","Age (year)","Age (yrs.)"])
                 if ci is not None and ca is not None:
                     meta=candidate; idc=ci; agec=ca
@@ -67,24 +67,27 @@ meta["age"]=pd.to_numeric(meta[agec],errors="coerce")
 assert meta.pid.is_unique and meta.age.between(5,20).all()
 meta["sex"]=meta[sexc].astype(str) if sexc else "unknown"
 audit["participants"]=len(meta); audit["age_summary"]=meta.age.describe().to_dict()
+audit["sex_counts"]=meta.sex.value_counts().to_dict()
+save()
 ids=set(meta.pid)
 def resolve(n):
     parts=pathlib.PurePosixPath(n).parts[:-1]
-    hits=[(i,idnorm(x)) for i,x in enumerate(parts) if idnorm(x) in ids]
-    if len(hits)!=1: return None
-    i,pid=hits[0]
-    if i+1>=len(parts): return None
-    return pid,norm(parts[i+1])
+    # Published hierarchy is participant/activity/file.
+    if len(parts)<2: return None
+    pid=idnorm(parts[-2])
+    if pid not in ids: return None
+    return pid,norm(parts[-1])
 rows=[]
 for name in ["Physical activity intensity data (10s).zip","Physical activity intensity data.zip"]:
     p=download(name,FILES[name])
     with zipfile.ZipFile(p) as z:
         ns=members(z,".xlsx")
+        print("ARCHIVE_STRUCTURE",name,"xlsx",len(ns),"matched_paths",sum(resolve(n) is not None for n in ns),flush=True)
         audit[name]={"files":len(ns),"path_depths":pd.Series([len(pathlib.PurePosixPath(n).parts) for n in ns]).value_counts().to_dict(),"column_examples":[],"matched":0,"unmapped":0}
         for n in ns:
             d=pd.read_excel(z.open(n)); a=audit[name]
             if len(a["column_examples"])<3: a["column_examples"].append(list(map(str,d.columns)))
-            key=resolve(n); mc=col(d,["METs","MET","METs (10s)","METs average","代谢当量"])
+            key=resolve(n); mc=col(d,["METs","MET","METs (10s)","METs average","代谢当量","METs (kcal/kg/h)"])
             if key is None or mc is None: a["unmapped"]+=1; continue
             a["matched"]+=1
             v=pd.to_numeric(d[mc],errors="coerce").dropna()
@@ -116,6 +119,5 @@ with zipfile.ZipFile(p) as z:
     ns=members(z,".txt")
     audit["accelerometry"]={"files":len(ns),"matched":sum(resolve(n) is not None for n in ns),"sites":pd.Series([pathlib.PurePosixPath(n).stem for n in ns]).value_counts().to_dict()}
     # only header; no participant-level data emitted
-    for n in ns[:2]:
-        with z.open(n) as f: audit["accelerometry"].setdefault("headers",[]).append(f.readline().decode("utf-8-sig",errors="replace").strip())
+    audit["accelerometry"]["damaged_count"]=sum("damaged" in n.lower() for n in ns)
 save()
