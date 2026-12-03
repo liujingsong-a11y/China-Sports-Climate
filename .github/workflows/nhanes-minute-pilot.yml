@@ -1,0 +1,125 @@
+name: NHANES minute activity pilot
+on:
+  push:
+    paths:
+      - '.github/workflows/nhanes-minute-pilot.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas scipy
+      - name: Download public data and verify checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p data/csv results
+          cd data
+          base=https://physionet.org/files/minute-level-step-count-nhanes/1.0.3
+          for f in SHA256SUMS.txt subject-info.csv csv/nhanes_1440_scsslsteps.csv.xz csv/nhanes_1440_scrfsteps.csv.xz csv/nhanes_1440_PAXPREDM.csv.xz csv/nhanes_1440_PAXFLGSM.csv.xz; do
+            curl --fail --location --retry 4 --connect-timeout 30 --max-time 600 "$base/$f" -o "$f" || curl --fail --location --retry 3 --max-time 600 "https://physionet-open.s3.amazonaws.com/minute-level-step-count-nhanes/1.0.3/$f" -o "$f"
+          done
+          python - <<'PY'
+          import hashlib, pathlib
+          checks={}
+          for line in pathlib.Path('SHA256SUMS.txt').read_text().splitlines():
+              p=line.split(maxsplit=1)
+              if len(p)==2: checks[p[1].lstrip('*').removeprefix('./')]=p[0]
+          for p in pathlib.Path('.').rglob('*'):
+              if p.is_file() and p.name!='SHA256SUMS.txt':
+                  k=p.as_posix()
+                  expected=checks.get(k) or checks.get(p.name)
+                  assert expected, ('missing checksum', k)
+                  assert hashlib.file_digest(p.open('rb'),'sha256').hexdigest()==expected,k
+                  print('VERIFIED',k,p.stat().st_size)
+          PY
+      - name: Compute paired daily walking metrics
+        shell: bash
+        run: |
+          python - <<'PY'
+          import itertools, json
+          import numpy as np
+          import pandas as pd
+          from scipy.stats import spearmanr
+          keys=['SEQN','PAXDAYM','PAXDAYWM']
+          mins=[f'min_{i:04d}' for i in range(1,1441)]
+          names=['scsslsteps','scrfsteps','PAXPREDM','PAXFLGSM']
+          readers=[pd.read_csv(f'data/csv/nhanes_1440_{n}.csv.xz',chunksize=256,low_memory=False) for n in names]
+          rows=[]
+          seen=set()
+          ids=set()
+          n_rows=0
+          n_valid=0
+          for blocks in itertools.zip_longest(*readers):
+              assert all(x is not None for x in blocks),'unequal row counts'
+              a,b,w,f=blocks
+              assert all(a[keys].equals(x[keys]) for x in [b,w,f]),'unaligned source rows'
+              assert all(set(mins).issubset(x.columns) for x in blocks),'missing minute fields'
+              for k in a[keys[:2]].itertuples(index=False,name=None):
+                  assert k not in seen,('duplicate day',k)
+                  seen.add(k)
+                  ids.add(k[0])
+              n_rows+=len(a)
+              av=a[mins].to_numpy(dtype=float)
+              bv=b[mins].to_numpy(dtype=float)
+              wear=w[mins].to_numpy(dtype=float)
+              flags=f[mins].astype(str).apply(lambda c:c.str.strip().str.lower()).to_numpy()
+              assert np.isin(flags,['true','false','0','1','0.0','1.0','nan','<na>','na']).all(),'unexpected flag coding'
+              good=(wear==1)&np.isin(flags,['false','0','0.0'])&np.isfinite(av)&np.isfinite(bv)&(av>=0)&(bv>=0)
+              valid=(good.sum(1)>=600)&a.PAXDAYM.between(2,8).to_numpy()
+              n_valid+=int(valid.sum())
+              for i in np.flatnonzero(valid):
+                  rec=dict(zip(keys,a.iloc[i][keys]))
+                  rec['wake_minutes']=int(good[i].sum())
+                  for lab,mat in [('ssl',av),('rf',bv)]:
+                      x=mat[i]; g=good[i]
+                      for threshold in [1,20,60]:
+                          act=g&(x>=threshold)
+                          edges=np.diff(np.r_[False,act,False].astype(int))
+                          starts=np.flatnonzero(edges==1); ends=np.flatnonzero(edges==-1)
+                          dur=ends-starts
+                          # Exclude bouts touching missing or nonwake minutes from duration statistics.
+                          complete=np.array([(s>0 and e<1440 and g[s-1] and g[e]) for s,e in zip(starts,ends)],dtype=bool)
+                          d=dur[complete]
+                          adjacent=g[:-1]&g[1:]
+                          denom=(act[:-1]&adjacent).sum()
+                          prefix=f'{lab}_{threshold}'
+                          rec[prefix+'_active_minutes']=int(act.sum())
+                          rec[prefix+'_end_probability']=float((act[:-1]&~act[1:]&adjacent).sum()/denom) if denom else np.nan
+                          rec[prefix+'_short_fraction']=float(d[d<=5].sum()/d.sum()) if d.sum() else np.nan
+                      rec[lab+'_steps']=float(x[g].sum())
+                  rows.append(rec)
+          day=pd.DataFrame(rows)
+          assert len(day)>0,'no valid days'
+          valid_counts=day.groupby('SEQN').size()
+          day=day[day.SEQN.isin(valid_counts[valid_counts>=3].index)].copy()
+          assert len(day)>0,'no eligible participants'
+          metrics=[c for c in day.columns if c not in keys]
+          person=day.groupby('SEQN')[metrics].mean()
+          for lab in ['ssl','rf']:
+              g=day.groupby('SEQN')[lab+'_steps']
+              person[lab+'_daily_cv']=g.std()/g.mean().replace(0,np.nan)
+          summary={'source_rows':n_rows,'source_people':len(ids),'valid_days_before_person_filter':n_valid,'eligible_people':len(person),'eligible_days':len(day),'metrics':{},'paired_spearman':{}}
+          for c in person:
+              x=person[c].dropna()
+              summary['metrics'][c]={'n':len(x),'median':float(x.median()),'q25':float(x.quantile(.25)),'q75':float(x.quantile(.75))}
+          for c in [c for c in person if c.startswith('ssl_')]:
+              other='rf_'+c[4:]
+              paired=person[[c,other]].dropna()
+              summary['paired_spearman'][c]={'n':len(paired),'rho':float(spearmanr(paired[c],paired[other]).statistic)}
+          # Exploratory unweighted estimates, not nationally representative.
+          out=json.dumps(summary,indent=2,allow_nan=False)
+          open('results/summary.json','w').write(out)
+          print(out)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nhanes-minute-pilot-summary
+          path: results/
