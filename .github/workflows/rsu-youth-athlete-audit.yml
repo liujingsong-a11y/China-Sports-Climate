@@ -1,0 +1,26 @@
+name: RSU youth athlete public documentation audit
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'analysis/rsu_youth_athletes/audit_public_docs.py'
+      - '.github/workflows/rsu-youth-athlete-audit.yml'
+permissions:
+  contents: read
+jobs:
+  public-docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python analysis/rsu_youth_athletes/audit_public_docs.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rsu-public-documentation-audit
+          path: rsu_public_audit/
+          if-no-files-found: warn
+          retention-days: 7
