@@ -58,8 +58,9 @@ def wald(m,cols,g):
     stat=float(b@np.linalg.solve(C,b)/len(cols))
     return dict(F=stat,df_num=len(cols),df_den=g-1,p=float(f.sf(stat,len(cols),g-1)))
 def wild_score(q,y,X,c,pooled=False,B=9999):
-    # Restricted, null-imposed Rademacher cluster score multiplier test;
-    # NOT a wild cluster bootstrap-t confidence interval.
+    # Restricted Rademacher cluster score test AND null-imposed wild cluster bootstrap-t.
+    # The t test uses the full FE projection of each cluster residual contribution.
+    # No bootstrap confidence interval is claimed.
     # Residualize both response and regressors on exactly the same fixed effects.
     ids=np.column_stack([pd.factorize(v)[0] for _,v in fe(q,pooled=pooled).items()])
     A=pyhdfe.create(ids,drop_singletons=False)
@@ -77,7 +78,28 @@ def wild_score(q,y,X,c,pooled=False,B=9999):
     w=rng.choice([-1,1],size=(B,G))
     obs=abs(score.sum())/den
     p=(1+np.count_nonzero(np.abs(w@score)/den>=obs-1e-12))/(B+1)
-    return dict(p_wild_score=float(p),draws=B,score_stat=float(obs),clusters=int(G))
+    # Reproject cluster residual vectors through FE once, then vectorize all draws.
+    E=np.zeros((len(g),G)); E[np.arange(len(g)),g]=e
+    E=A.residualize(E)
+    if np.linalg.matrix_rank(D)<D.shape[1]: raise ValueError("rank deficient residualized design")
+    inv=np.linalg.inv(D.T@D)
+    M=inv@D.T@E
+    L=E-D@M
+    influence=D@inv@c
+    cluster_matrix=np.zeros((G,G))
+    np.add.at(cluster_matrix,g,influence[:,None]*L)
+    bhat=inv@D.T@Y
+    resid=Y-D@bhat
+    obs_score=np.bincount(g,weights=influence*resid,minlength=G)
+    denom=np.sqrt(obs_score@obs_score)
+    if denom<=0: raise ValueError("zero unrestricted variance")
+    obs_t=abs(c@bhat)/denom
+    bstar=w@(c@M)
+    se_star=np.linalg.norm(w@cluster_matrix.T,axis=1)
+    valid=se_star>1e-14
+    if valid.sum()<.99*B: raise ValueError("degenerate bootstrap draws")
+    p_t=(1+np.count_nonzero(np.abs(bstar[valid])/se_star[valid]>=obs_t-1e-12))/(1+valid.sum())
+    return dict(p_wild_score=float(p),p_wild_t=float(p_t),draws=B,valid_draws=int(valid.sum()),score_stat=float(obs),t_cr0=float(obs_t),clusters=int(G))
 def spline_basis(x,knots):
     # Continuous piecewise linear spline, exact hinge tests, no extrapolation.
     # For zero-heavy rainfall use positive-only quantile knots, plus linear rainfall.
@@ -138,7 +160,9 @@ def adjust():
         if d.empty: continue
         p="p_wild_score" if name=="wild_score" else "p"
         grouping=["spec","test"] if name=="omnibus" else ["spec"]
-        for _,idx in d.groupby(grouping).groups.items(): d.loc[idx,"q_bh"]=multipletests(d.loc[idx,p],method="fdr_bh")[1]
+        for _,idx in d.groupby(grouping).groups.items():
+            d.loc[idx,"q_bh"]=multipletests(d.loc[idx,p],method="fdr_bh")[1]
+            if name=="wild_score": d.loc[idx,"q_wild_t_bh"]=multipletests(d.loc[idx,"p_wild_t"],method="fdr_bh")[1]
         d.to_csv(OUT/(name+".csv"),index=False)
 def prepare():
     q=pd.read_pickle(st.PRIVATE/"base.pkl")
@@ -152,6 +176,7 @@ def prepare():
     q=q[q.sport.isin(SPORTS)&q.year.between(2016,2024)].copy()
     q["city_yearmonth"]=q.city+"_"+q.year.astype(str)+"_"+q.month.astype(str)
     bad=(q.tmin>q.tmean)|(q.tmean>q.tmax)|(q.tmin>q.tmax)
+    q.attrs["bad_temperature"]=int(bad.sum())
     q.loc[bad,["tmin","tmax"]]=np.nan
     q["complete7"]=q[ALL].notna().all(axis=1)
     a=q.groupby(["city","year","sport"]).agg(n=("complete7","size"),complete7=("complete7","sum")).reset_index()
@@ -166,7 +191,7 @@ def main():
     audit=pd.read_csv(st.PUBLIC/"tracks"/"city_audit.csv")
     audit["retention"]=audit.valid/audit.all_gpx
     low=audit.loc[audit.retention<.20,"city"].tolist()
-    (OUT/"design.json").write_text(json.dumps(dict(years=[2016,2024],eligible=len(q),complete=len(d),bad_temperature=int(((q.tmin>q.tmean)|(q.tmean>q.tmax)).sum()),low_retention_cities=low,threshold=.2,python=platform.python_version(),numpy=np.__version__,pandas=pd.__version__,scipy=scipy.__version__,note="Post-exploratory analysis specification; uploaded routes only. Main mean-temperature model; alternate max/min models; spline curves pointwise, not thresholds."),indent=2))
+    (OUT/"design.json").write_text(json.dumps(dict(years=[2016,2024],eligible=len(q),complete=len(d),bad_temperature=q.attrs.get("bad_temperature"),low_retention_cities=low,threshold=.2,python=platform.python_version(),numpy=np.__version__,pandas=pd.__version__,scipy=scipy.__version__,note="Post-exploratory analysis specification; uploaded routes only. Main mean-temperature model; alternate max/min models; spline curves pointwise, not thresholds."),indent=2))
     for s,z in d.groupby("sport"):
         for y in YS:
             run(z,y,"primary_common7",s)
@@ -202,7 +227,7 @@ def selftest():
     run(q,"distance_km","test","mountaineering")
     nonlinear(q,"distance_km","mountaineering")
     b=wild_score(q,"distance_km",design(q),{"prec":1},B=199)
-    assert len(ROWS)==5 and len(CURVES)>0 and not ERR and 0<b["p_wild_score"]<=1,ERR
+    assert len(ROWS)==5 and len(CURVES)>0 and not ERR and 0<b["p_wild_score"]<=1 and 0<b["p_wild_t"]<=1,ERR
     print("Synthetic zero-heavy precipitation, FE, spline and wild score selftest passed.")
 if __name__=="__main__":
     if "--self-test" in sys.argv: selftest()
