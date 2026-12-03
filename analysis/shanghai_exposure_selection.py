@@ -266,7 +266,7 @@ for sample,z in [("all_span",grid),("no_lockdown_span",grid[~grid.date.between("
 # Mutually exclusive hourly intensity bins, as opposed to overlapping thresholds.
 # All weather burden AND other duration controls retained. Outcome log steps and raw steps.
 other=[c+"_hours" for c in events if c!="rain"]
-cover=grid.groupby("id").observed.mean()
+cover=grid.groupby("id")["observed"].mean()
 coverage=pd.DataFrame({"id":cover.index,"coverage":cover.to_numpy()})
 d=d.merge(coverage,on="id",validate="many_to_one")
 d["raw_steps"]=d.steps
