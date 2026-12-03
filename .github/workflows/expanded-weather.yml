@@ -13,7 +13,7 @@ concurrency:
 jobs:
   expanded:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 360
     env:
       OPENBLAS_NUM_THREADS: '1'
       OMP_NUM_THREADS: '1'
@@ -27,23 +27,23 @@ jobs:
       - run: pip install numpy pandas requests xarray netCDF4 statsmodels patsy linearmodels pyhdfe scipy
       - run: python -m py_compile analysis/national_analysis.py analysis/staged_analysis.py analysis/expanded_weather_models.py
       - name: Prepare private track data
-        run: timeout --kill-after=30s 55m python analysis/staged_analysis.py tracks
+        run: timeout --kill-after=30s 40m python analysis/staged_analysis.py tracks
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: expanded-tracks-audit
+          name: revised-tracks-audit
           path: staged_results/tracks/
           if-no-files-found: ignore
           retention-days: 14
-      - name: Match tmean
+      - name: Match rh
         continue-on-error: true
         shell: bash
         run: |
-          mkdir -p staged_results/tmean
+          mkdir -p staged_results/rh
           set +e
-          timeout --kill-after=30s 35m python analysis/staged_analysis.py tmean
+          timeout --kill-after=30s 55m python analysis/staged_analysis.py rh
           status=$?
-          printf '{"exit_code":%s}\n' "$status" > staged_results/tmean/stage_exit.json
+          printf '{"exit_code":%s}\n' "$status" > staged_results/rh/stage_exit.json
           if [ -d "$RUNNER_TEMP/sports_private" ]; then
             find "$RUNNER_TEMP/sports_private" -mindepth 1 -maxdepth 1 -type d -exec rm -rf -- {} +
           fi
@@ -51,8 +51,28 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: expanded-tmean-audit
-          path: staged_results/tmean/
+          name: revised-rh-audit
+          path: staged_results/rh/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Match ssd
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p staged_results/ssd
+          set +e
+          timeout --kill-after=30s 50m python analysis/staged_analysis.py ssd
+          status=$?
+          printf '{"exit_code":%s}\n' "$status" > staged_results/ssd/stage_exit.json
+          if [ -d "$RUNNER_TEMP/sports_private" ]; then
+            find "$RUNNER_TEMP/sports_private" -mindepth 1 -maxdepth 1 -type d -exec rm -rf -- {} +
+          fi
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: revised-ssd-audit
+          path: staged_results/ssd/
           if-no-files-found: ignore
           retention-days: 14
       - name: Match prec
@@ -71,19 +91,19 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: expanded-prec-audit
+          name: revised-prec-audit
           path: staged_results/prec/
           if-no-files-found: ignore
           retention-days: 14
-      - name: Match rh
+      - name: Match tmean
         continue-on-error: true
         shell: bash
         run: |
-          mkdir -p staged_results/rh
+          mkdir -p staged_results/tmean
           set +e
-          timeout --kill-after=30s 35m python analysis/staged_analysis.py rh
+          timeout --kill-after=30s 30m python analysis/staged_analysis.py tmean
           status=$?
-          printf '{"exit_code":%s}\n' "$status" > staged_results/rh/stage_exit.json
+          printf '{"exit_code":%s}\n' "$status" > staged_results/tmean/stage_exit.json
           if [ -d "$RUNNER_TEMP/sports_private" ]; then
             find "$RUNNER_TEMP/sports_private" -mindepth 1 -maxdepth 1 -type d -exec rm -rf -- {} +
           fi
@@ -91,28 +111,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: expanded-rh-audit
-          path: staged_results/rh/
-          if-no-files-found: ignore
-          retention-days: 14
-      - name: Match ssd
-        continue-on-error: true
-        shell: bash
-        run: |
-          mkdir -p staged_results/ssd
-          set +e
-          timeout --kill-after=30s 30m python analysis/staged_analysis.py ssd
-          status=$?
-          printf '{"exit_code":%s}\n' "$status" > staged_results/ssd/stage_exit.json
-          if [ -d "$RUNNER_TEMP/sports_private" ]; then
-            find "$RUNNER_TEMP/sports_private" -mindepth 1 -maxdepth 1 -type d -exec rm -rf -- {} +
-          fi
-          exit "$status"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: expanded-ssd-audit
-          path: staged_results/ssd/
+          name: revised-tmean-audit
+          path: staged_results/tmean/
           if-no-files-found: ignore
           retention-days: 14
       - name: Match wind
@@ -121,7 +121,7 @@ jobs:
         run: |
           mkdir -p staged_results/wind
           set +e
-          timeout --kill-after=30s 30m python analysis/staged_analysis.py wind
+          timeout --kill-after=30s 25m python analysis/staged_analysis.py wind
           status=$?
           printf '{"exit_code":%s}\n' "$status" > staged_results/wind/stage_exit.json
           if [ -d "$RUNNER_TEMP/sports_private" ]; then
@@ -131,7 +131,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: expanded-wind-audit
+          name: revised-wind-audit
           path: staged_results/wind/
           if-no-files-found: ignore
           retention-days: 14
@@ -141,7 +141,7 @@ jobs:
         run: |
           mkdir -p staged_results/tmax
           set +e
-          timeout --kill-after=30s 30m python analysis/staged_analysis.py tmax
+          timeout --kill-after=30s 25m python analysis/staged_analysis.py tmax
           status=$?
           printf '{"exit_code":%s}\n' "$status" > staged_results/tmax/stage_exit.json
           if [ -d "$RUNNER_TEMP/sports_private" ]; then
@@ -151,7 +151,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: expanded-tmax-audit
+          name: revised-tmax-audit
           path: staged_results/tmax/
           if-no-files-found: ignore
           retention-days: 14
@@ -161,7 +161,7 @@ jobs:
         run: |
           mkdir -p staged_results/tmin
           set +e
-          timeout --kill-after=30s 30m python analysis/staged_analysis.py tmin
+          timeout --kill-after=30s 25m python analysis/staged_analysis.py tmin
           status=$?
           printf '{"exit_code":%s}\n' "$status" > staged_results/tmin/stage_exit.json
           if [ -d "$RUNNER_TEMP/sports_private" ]; then
@@ -171,17 +171,17 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: expanded-tmin-audit
+          name: revised-tmin-audit
           path: staged_results/tmin/
           if-no-files-found: ignore
           retention-days: 14
       - name: Estimate weather effects and sport contrasts
         if: always()
-        run: timeout --kill-after=30s 45m python analysis/expanded_weather_models.py
+        run: timeout --kill-after=30s 50m python analysis/expanded_weather_models.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: expanded-weather-inference
+          name: revised-weather-inference
           path: expanded_results/
           if-no-files-found: ignore
           retention-days: 14
