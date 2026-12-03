@@ -1,0 +1,28 @@
+name: Youth PA activity suitability
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'analysis/youth_pa/activity_suitability.py'
+      - '.github/workflows/youth-pa-suitability.yml'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests pandas numpy scipy statsmodels openpyxl
+      - run: python -m py_compile analysis/youth_pa/activity_suitability.py
+      - run: python analysis/youth_pa/activity_suitability.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: youth-pa-suitability-aggregate
+          path: youth_suitability_results/
+          if-no-files-found: warn
+          retention-days: 7
