@@ -91,7 +91,8 @@ import shutil
 import time
 import statsmodels.formula.api as smf
 from statsmodels.stats.multitest import multipletests
-from patsy import build_design_matrices
+from patsy import build_design_matrices, dmatrix
+from linearmodels.iv import AbsorbingLS
 
 CITIES="Beijing Shanghai Guangzhou Shenzhen Hangzhou Chengdu Xian Nanjing Wuhan Chongqing Tianjin Qingdao Dalian Shenyang Changsha Zhengzhou Xiamen Kunming Hefei Harbin Jinan Fuzhou Nanchang Nanning Guiyang Taiyuan Lanzhou Changchun Haikou Ningbo".split()
 EXPECTED=[13005,9456,10906,11053,9486,8169,7515,11198,9209,7204,6441,8295,6612,7689,7837,5908,7988,5585,6424,4579,6316,8826,5019,5220,3031,3855,2359,3907,2816,5654]
@@ -279,8 +280,8 @@ def weather(df,tmp):
         emit("weather_coverage.json",{"n_tracks":len(df),"counts":{v:int(df[v].notna().sum()) for v in SOURCES if v in df}})
     # Min/max consistency is a QA flag, not silent deletion from mean-only models.
     bad=(df.tmin>df.tmean)|(df.tmean>df.tmax)
-    emit("weather_coverage.json",{"n_tracks":len(df),"counts":{v:int(df[v].notna().sum()) for v in SOURCES},"complete_7":int(df[list(SOURCES)].notna().all(axis=1).sum()),"temperature_order_inconsistent":int(bad.sum())})
     df.loc[bad,["tmin","tmax"]]=np.nan
+    emit("weather_coverage.json",{"n_tracks":len(df),"counts":{v:int(df[v].notna().sum()) for v in SOURCES},"complete_7":int(df[list(SOURCES)].notna().all(axis=1).sum()),"temperature_order_inconsistent":int(bad.sum())})
     cov=df.groupby(["city","year"]).agg(n=("distance_km","size"),**{v:(v,"count") for v in SOURCES}).reset_index()
     cov[cov.n>=20].to_csv(OUT/"coverage_city_year.csv",index=False)
     return df
@@ -292,7 +293,7 @@ def analyze(df):
     ag=g.groupby(["sport","band"],observed=True).agg(n=("distance_km","size"),days=("city_day","nunique"),median_km=("distance_km","median"),median_minutes=("duration_min","median")).reset_index()
     ag[ag.n>=20].to_csv(OUT/"temperature_bands.csv",index=False)
     out=[]; curves=[]; errors=[]
-    controls="C(city_month)+C(city_year)+C(weekday)"
+    controls=["city_month","city_year","weekday"]
     climate=" + np.log1p(prec) + rh + ssd + wind"
     for sport,s in g.groupby("sport"):
         for outcome in ("distance_km","duration_min"):
@@ -307,25 +308,30 @@ def analyze(df):
                 term=f"bs({temp},df=4,degree=3)" if spec=="weather_spline" else temp
                 try:
                     # City-date cluster absorbs within-city-day dependence. City cluster sensitivity separate.
-                    fit=smf.ols("log_y ~ "+term+" + "+controls+(climate if mult else ""),data=q).fit(cov_type="cluster",cov_kwds={"groups":q.city_day})
+                    X=dmatrix("0 + "+term+(climate if mult else ""),q,return_type="dataframe")
+                    fe=q[controls].astype("category")
+                    groups=pd.Series(pd.factorize(q.city_day)[0],index=q.index)
+                    model=AbsorbingLS(q.log_y,X,absorb=fe,drop_absorbed=True)
+                    fit=model.fit(method="hdfe",cov_type="clustered",clusters=groups,debiased=True)
                     row={"sport":sport,"outcome":outcome,"spec":spec,"n":len(q),"cities":int(q.city.nunique()),"city_days":int(q.city_day.nunique()),"r2":float(fit.rsquared)}
                     if spec!="weather_spline":
                         b=float(fit.params[temp]); ci=fit.conf_int().loc[temp]
                         row.update(effect_pct_per_5c=float(100*np.expm1(5*b)),ci_low=float(100*np.expm1(5*ci.iloc[0])),ci_high=float(100*np.expm1(5*ci.iloc[1])),p=float(fit.pvalues[temp]))
                         if q.city.nunique()>=20:
-                            cf=fit.get_robustcov_results(cov_type="cluster",groups=q.city,use_t=True)
-                            j=fit.model.exog_names.index(temp); ci2=cf.conf_int()[j]
-                            row.update(city_cluster_ci_low=float(100*np.expm1(5*ci2[0])),city_cluster_ci_high=float(100*np.expm1(5*ci2[1])),city_cluster_p=float(cf.pvalues[j]))
+                            cf=model.fit(method="hdfe",cov_type="clustered",clusters=pd.Series(pd.factorize(q.city)[0],index=q.index),debiased=True)
+                            ci2=cf.conf_int().loc[temp]
+                            row.update(city_cluster_ci_low=float(100*np.expm1(5*ci2.iloc[0])),city_cluster_ci_high=float(100*np.expm1(5*ci2.iloc[1])),city_cluster_p=float(cf.pvalues[temp]))
                     else:
                         base=q.iloc[[0]].copy()
                         ref=float(q[temp].median())
                         vals=np.unique(np.quantile(q[temp],np.linspace(.05,.95,19)))
                         a=base.copy(); a[temp]=ref
-                        x0=np.asarray(build_design_matrices([fit.model.data.design_info],a)[0])[0]
+                        x0=np.asarray(build_design_matrices([X.design_info],a)[0])[0]
                         for v in vals:
                             b=base.copy();b[temp]=v
-                            x=np.asarray(build_design_matrices([fit.model.data.design_info],b)[0])[0]-x0
-                            delta=float(x@fit.params); se=float(np.sqrt(max(0,x@fit.cov_params()@x)))
+                            x=np.asarray(build_design_matrices([X.design_info],b)[0])[0]-x0
+                            x=pd.Series(x,index=X.columns).reindex(fit.params.index).to_numpy()
+                            delta=float(x@fit.params); se=float(np.sqrt(max(0,x@fit.cov@x)))
                             curves.append({"sport":sport,"outcome":outcome,"temp_c":float(v),"reference_c":ref,"effect_pct":float(100*np.expm1(delta)),"ci_low":float(100*np.expm1(delta-1.96*se)),"ci_high":float(100*np.expm1(delta+1.96*se))})
                     out.append(row)
                 except Exception as e: errors.append({"sport":sport,"outcome":outcome,"spec":spec,"error":str(e)[:250]})
