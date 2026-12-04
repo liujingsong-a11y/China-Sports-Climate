@@ -168,7 +168,7 @@ def fit(z,y,pred,codes,focus,label,sample,definition,weights=None):
         # Do not report ambiguous focal coefficients.
         diagnostics.append(dict(model=label,sample=sample,definition=definition,rank=rank,columns=len(names),status="aliased_nonzero_columns"));return
     A=A[:,keep];nn=[names[i] for i in keep]
-    sc=np.linalg.norm(A,axis=0);A=A/sc
+    column_scale=np.linalg.norm(A,axis=0);A=A/column_scale
     m=sm.OLS(Y,A).fit();ids=factor(z.id);weeks=factor(z.date.dt.to_period("W"));dates=factor(z.date)
     covs={"person_week":cov_cluster_2groups(m,ids,weeks)[0],"person_date":cov_cluster_2groups(m,ids,dates)[0],"week_only":cov_cluster(m,weeks)}
     # Contrasts based on full covariance, not significance of separate slopes.
@@ -179,12 +179,13 @@ def fit(z,y,pred,codes,focus,label,sample,definition,weights=None):
     for term in focus:
         v=np.zeros(len(nn))
         if term.startswith("difference:"):
-            c=term.split(":",1)[1]
-            if "regular:"+c not in nn or "timing:"+c not in nn:continue
-            v[nn.index("regular:"+c)]=1;v[nn.index("timing:"+c)]=-1
+            cs=term.split(":",1)[1].split("+")
+            if any("regular:"+c not in nn or "timing:"+c not in nn for c in cs):continue
+            for c in cs:
+                v[nn.index("regular:"+c)]=1;v[nn.index("timing:"+c)]=-1
         elif term in nn:v[nn.index(term)]=1
         else:continue
-        v=v/sc
+        v=v/column_scale
         beta=float(v@m.params);den=float(v@bread@v)
         if den<=0:continue
         restricted=m.params-bread@v*(beta/den)
@@ -287,6 +288,7 @@ grid["prob"]=pr
 grid["ipw"]=1/np.clip(pr,.05,.995)
 d=d.merge(grid.loc[grid["observed"]==1,["id","date","prob","ipw"]],on=["id","date"],validate="one_to_one")
 d["ipw_trim"]=d.ipw.clip(upper=d.ipw.quantile(.99))
+d["ipw_trim95"]=d.ipw.clip(upper=d.ipw.quantile(.95))
 d["raw_steps"]=d.steps
 d["relative_steps"]=100*(d.steps-d.expected)/d.expected
 print("IPW",dict(auc=roc_auc_score(grid["observed"],pr),brier=brier_score_loss(grid["observed"],pr),obs_rate=grid["observed"].mean(),pred_mean=pr.mean(),weights=d.ipw.describe().to_dict(),ess=float(d.ipw.sum()**2/(d.ipw**2).sum()),trim_ess=float(d.ipw_trim.sum()**2/(d.ipw_trim**2).sum())),flush=True)
@@ -346,6 +348,24 @@ for sample,q in [("mixed_rain_dates",z),("mixed_rain_no_lockdown",z[~z.date.betw
         for outcome in ["wet_delta","dry_delta","delta","wet_share_change"]:
             fit(q,outcome,pred,fe(q),foc,"mechanism_"+label+"_"+outcome,sample,"sd",q.ipw_trim.to_numpy())
     print("DONE mechanism",sample,len(q),q.id.nunique(),flush=True)
+
+# Weight-truncation sensitivity; do not choose truncation based on significance.
+for sample,z in [("all",d),("no_lockdown",d[~d.date.between("2022-03-01","2022-06-30")])]:
+    rr=["rain_light","rain_middle","rain_heavy"]
+    pred=mkpred(z,rr)
+    foc=[m+":"+c for c in rr for m in ["regular","timing","difference"]]
+    for outcome in ["y","raw_steps"]:
+        for weight in ["ipw","ipw_trim95"]:
+            fit(z,outcome,pred,fe(z),foc,"weight_sensitivity_"+outcome+"_"+weight,sample,"sd",z[weight].to_numpy())
+# Formal joint contrast for an additional hour of rain accompanied by strong wind:
+# rain intensity bin + strong wind duration + simultaneous rain-wind duration.
+# All other modeled variables held fixed; this is a conditional coefficient contrast.
+for sample,z in [("all",d),("no_lockdown",d[~d.date.between("2022-03-01","2022-06-30")])]:
+    rr=["rain_light","rain_middle","rain_heavy"]
+    pred=mkpred(z,rr)
+    foc=["difference:"+c for c in rr]+["difference:wind_hours","difference:rainwind_hours","difference:rain_middle+wind_hours+rainwind_hours","difference:rain_heavy+wind_hours+rainwind_hours","difference:wind_hours+rainwind_hours"]
+    fit(z,"raw_steps",pred,fe(z),foc,"compound_contrasts",sample,"sd",z.ipw_trim.to_numpy())
+
 # Global correction of all newly computed tests, separate inference estimators.
 f=pd.DataFrame(rows)
 for pcol,qcol in [("p","q_global"),("wild_week_p","wild_q_global"),("wild_2week_p","wild_2week_q_global"),("wild_4week_p","wild_4week_q_global")]:
