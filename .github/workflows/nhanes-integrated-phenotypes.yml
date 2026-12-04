@@ -448,10 +448,16 @@ jobs:
           # Revisit all 12 prior outcomes, without selecting by the new p values.
           results=[];predictions=[];correlations=[];joint_diagnostics=[]
           from patsy import build_design_matrices
+          from patsy import PatsyError
+          # Freeze categorical coding over both cycles without consulting outcomes.
+          # For held-out prediction, remove test rows with levels absent from training:
+          # their category-specific effects cannot be estimated from training data.
+          prediction_categories=['RIAGENDR','RIDRETH3','smoking','alcohol_group']+domain_cols
+
           for cycle in [2011,2013]:
               corr=p.loc[p.cycle==cycle,[x+'_z' for x in features]].corr(method='spearman')
               for i,a in enumerate(corr.columns):
-                  for b in corr.columns[i+1:]:correlations.append({'cycle':cycle,'feature1':a,'feature2':b,'spearman':float(corr.loc[a,b])})
+                  for b in corr.columns[i+1:]:correlations.append({'cycle':cycle,'feature1':a,'feature2':b,'spearman':float(corr.loc[a,b]) if pd.notna(corr.loc[a,b]) else None})
           def domain(outcome,terms,bmi=True):
               system,weight,medextra=outcomes[outcome]
               cols=['RIDAGEYR','RIAGENDR','RIDRETH3','BMXHT','INDFMPIR','smoking','wake','logsteps_consensus','logmims','SDMVSTRA','SDMVPSU','cycle',outcome,weight]+domain_cols+terms
@@ -502,8 +508,17 @@ jobs:
                   zz,bb,ww=domain(outcome,[term])
                   run(outcome,zz,bb,ww,[term],'temporal_exploratory')
               # Cross-cycle predictive gain versus established MIMS-based benchmark analogues.
-              train=z[z.cycle==2011];test=z[z.cycle==2013]
-              if min(len(train),len(test))<300:continue
+              train=z[z.cycle==2011].copy();test=z[z.cycle==2013].copy()
+              n_test_initial=len(test)
+              cats=prediction_categories+[c for c in ['med','bpmed','dmmed'] if 'C('+c+')' in base]
+              excluded_levels={}
+              for col in cats:
+                  unseen=~test[col].isin(train[col].unique())
+                  if unseen.any():excluded_levels[col]=int(unseen.sum())
+                  test=test.loc[~unseen].copy()
+              if min(len(train),len(test))<300:
+                  joint_diagnostics.append({'outcome':outcome,'analysis':'prediction','error':'Too few common-support observations','n_test_initial':n_test_initial,'n_test_final':len(test)})
+                  continue
               y=test[outcome].to_numpy();w=test[wcol].to_numpy();mean=np.average(y,weights=w)
               vals={}
               for label,terms in [('volume',[]),('benchmarks',bench),('structure',main),('combined',bench+main)]:
@@ -516,9 +531,12 @@ jobs:
                       pred=xt.to_numpy()@beta
                       mse=np.average((y-pred)**2,weights=w)
                       vals[label]={'rmse':float(np.sqrt(mse)),'r2':float(1-mse/np.average((y-mean)**2,weights=w))}
-                  except (ValueError,np.linalg.LinAlgError) as e:
+                  except (ValueError,np.linalg.LinAlgError,PatsyError) as e:
                       joint_diagnostics.append({'outcome':outcome,'analysis':'prediction_'+label,'error':str(e)})
-              predictions.append({'outcome':outcome,'n_train':len(train),'n_test':len(test),'metrics':vals})
+              predictions.append({'outcome':outcome,'n_train':len(train),'n_test':len(test),'n_test_initial':n_test_initial,'excluded_unseen_levels':excluded_levels,'metrics':vals})
+              pd.DataFrame(results).to_csv('results/models_partial_uncorrected.csv',index=False)
+              print('OUTCOME_DONE',outcome,'models',len(results),'test_n',len(test),flush=True)
+
           rr=pd.DataFrame(results)
           rr['q_global_cycle']=np.nan
           for _,idx in rr.groupby('cycle').groups.items():rr.loc[idx,'q_global_cycle']=multipletests(rr.loc[idx,'p'],method='fdr_bh')[1]
