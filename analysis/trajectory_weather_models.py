@@ -125,7 +125,7 @@ def main():
             md=fit(q,"distance_km",X,"log","main"); mt=fit(q,"duration_min",X,"log","main");ms=fit(q,"elapsed_speed_kmh",X,"log","main")
             for v in WEATHER:
                 b=md.params[v];c=mt.params[v];e=ms.params[v]
-                DECOMP.append(dict(sport=s,variable=v,n=len(q),distance_beta=b,duration_beta=c,speed_beta=e,identity_residual=b-c-e,**{"speed_"+k:a for k,a in estimate(ms,{v:1},q.city.nunique(),"log").items()}))
+                DECOMP.append(dict(sport=s,variable=v,n=len(q),distance_beta=b,duration_beta=c,identity_residual=b-c-e,**{"speed_"+k:a for k,a in estimate(ms,{v:1},q.city.nunique(),"log").items()}))
             if max(abs(md.params-mt.params-ms.params))>1e-7:raise ValueError("decomposition identity failed")
         except Exception as e:ERR.append(dict(spec="decomposition",sport=s,error=str(e)))
         flush()
