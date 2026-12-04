@@ -1,0 +1,26 @@
+name: Youth PA complementarity benchmark
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'analysis/youth_pa/complementarity.py'
+      - '.github/workflows/youth-pa-complement.yml'
+permissions:
+  contents: read
+jobs:
+  analysis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests pandas numpy scipy statsmodels openpyxl scikit-learn
+      - run: python analysis/youth_pa/complementarity.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: youth-pa-complement-aggregate
+          path: youth_complement_results/
+          retention-days: 7
