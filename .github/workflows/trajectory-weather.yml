@@ -181,6 +181,7 @@ jobs:
           path: staged_results/tmin/
           if-no-files-found: ignore
           retention-days: 14
+      # Rerun after correcting duplicate speed_beta export key (no model specification change).
       - name: Estimate spatial shape, pace and repeated-route effects
         if: always()
         run: timeout --kill-after=30s 50m python analysis/trajectory_weather_models.py
