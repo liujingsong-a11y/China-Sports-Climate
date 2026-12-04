@@ -42,7 +42,11 @@ def city_task(city,expected):
                     if not sport: qc["non_target_or_unknown_type"]+=1; continue
                     raw=z.read(name); digest=hashlib.sha256(raw).hexdigest()
                     if digest in seen: qc["duplicate_within_city"]+=1; continue
-                    try: row,reason=n.parse(raw,sport)
+                    try:
+                        if os.environ.get("SPORTS_TRAJECTORY_FEATURES")=="1":
+                            from trajectory_features import parse
+                        else: parse=n.parse
+                        row,reason=parse(raw,sport)
                     except (ET.ParseError,ValueError,OverflowError): row,reason=None,"parse_error"
                     if row is None: qc[reason]+=1; continue
                     seen.add(digest)
