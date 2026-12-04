@@ -79,6 +79,7 @@ def pooled(q,y,kind,tag):
         AUDIT.append(dict(**a,status="ok"))
     except Exception as e: ERR.append(dict(**a,error=str(e)[:500]))
 def prepare():
+    sv.OUT=OUT
     q=sv.prepare()
     assert "feature_error" in q
     audit=[]
@@ -113,7 +114,7 @@ def main():
             if primary:
                 run(q,y,kind,s,"strict_city_yearmonth",mode="strict")
                 run(q[~q.year.between(2020,2022)],y,kind,s,"exclude_pandemic")
-                run(q[q.median_gap_s<=10],y,kind,s,"dense_sampling")
+                run(q[(q.median_gap_s<=10)&(q.max_gap_s<=60)],y,kind,s,"dense_sampling")
                 for v in ["tmax","tmin"]:run(q,y,kind,s,"alternative_"+v,variables=[v]+WEATHER[1:])
             if y in ["elapsed_speed_kmh","speed_cv","low_speed_fraction","duration_min","distance_km"]:
                 run(h[h.sport==s],y,kind,s,"repeated_route",mode="route")
