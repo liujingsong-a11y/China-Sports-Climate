@@ -68,7 +68,8 @@ jobs:
           rows=[]
           seen=set()
           mims_audit=Counter()
-          alg_names=['scsslsteps','scrfsteps','actisteps','adeptsteps','oaksteps','vssteps','vsrevsteps']
+          raw_names=['scsslsteps','scrfsteps','actisteps','adeptsteps','oaksteps','vssteps','vsrevsteps']
+          alg_names=['actilife','adept','oak','stepcount','verisense']
           for blocks in itertools.zip_longest(*readers):
               assert all(x is not None for x in blocks),'unequal row counts'
               dct=dict(zip(names,blocks))
@@ -81,18 +82,21 @@ jobs:
               flags=np.char.lower(np.char.strip(f[mins].to_numpy(dtype=str)))
               mv=m[mins].to_numpy(dtype=float)
               ac=acdf[mins].to_numpy(dtype=float)
-              mats={name:dct[name][mins].to_numpy(dtype=float) for name in alg_names}
+              raw_mats={name:dct[name][mins].to_numpy(dtype=float) for name in raw_names}
+              mats={'actilife':raw_mats['actisteps'],'adept':raw_mats['adeptsteps'],'oak':raw_mats['oaksteps'],'stepcount':np.nanmedian(np.stack([raw_mats['scsslsteps'],raw_mats['scrfsteps']],axis=0),axis=0),'verisense':np.nanmedian(np.stack([raw_mats['vssteps'],raw_mats['vsrevsteps']],axis=0),axis=0)}
               stack=np.stack([mats[name] for name in alg_names],axis=0)
+              raw_stack=np.stack([raw_mats[name] for name in raw_names],axis=0)
               step_valid=np.isfinite(stack)&(stack>=0)
+              raw_valid=np.isfinite(raw_stack)&(raw_stack>=0)
               base=(wear==1)&np.isin(flags,clean)&np.isfinite(mv)&(mv>=0)
-              good=base&step_valid.all(axis=0)
+              good=base&step_valid.all(axis=0)&raw_valid.all(axis=0)
               ac_good=good&np.isfinite(ac)&(ac>=0)
-              mims_audit.update({'base_wear_unflagged_minutes':int(base.sum()),'all_seven_step_algorithms_valid_minutes':int(good.sum()),'AC_valid_minutes':int(ac_good.sum()),'missing_or_negative_mims':int((base&~(np.isfinite(mv)&(mv>=0))).sum())})
+              mims_audit.update({'base_wear_unflagged_minutes':int(base.sum()),'all_five_algorithm_families_and_seven_streams_valid_minutes':int(good.sum()),'AC_valid_minutes':int(ac_good.sum()),'missing_or_negative_mims':int((base&~(np.isfinite(mv)&(mv>=0))).sum())})
               n=good.sum(1)
               safe_n=np.maximum(n,1)
               consensus=np.median(stack,axis=0)
               v=np.where(good,mv,0)
-              av=mats['scsslsteps'];bv=mats['scrfsteps']
+              av=raw_mats['scsslsteps'];bv=raw_mats['scrfsteps']
               z=a[keys].copy()
               z['wake']=n
               z['mims']=v.sum(1)/safe_n
@@ -107,7 +111,7 @@ jobs:
               num=active.sum(1)
               z['step_minute_disagreement']=np.divide(np.where(active,minute_sd/(minute_mean+1),0).sum(1),np.maximum(num,1))
               detects=(stack>0).sum(axis=0)
-              z['step_detection_agreement']=np.divide((active&(detects>=5)).sum(1),np.maximum(num,1))
+              z['step_detection_agreement']=np.divide((active&(detects>=3)).sum(1),np.maximum(num,1))
               for alg,mat in [('ssl',av),('rf',bv)]:
                   z[alg+'_steps']=np.where(good,mat,0).sum(1)
                   for th in [1,20]:
@@ -320,7 +324,7 @@ jobs:
           p['bpmed']=np.select([p.BPQ050A==1,(p.BPQ050A==2)|((p.BPQ040A==2)&p.BPQ050A.isna())|((p.BPQ020==2)&p.BPQ040A.isna())],['yes','no'],default='unknown')
           p['dmmed']=np.select([(p.DIQ050==1)|(p.DIQ070==1),p.DIQ010==2,((p.DIQ050==2)&(p.DIQ070==2))],['yes','no','no'],default='unknown')
           out['models']=[]
-          out['analysis_note']='Exploratory movement-phenotype screen. Seven step algorithms form a minute-level median consensus; algorithm dispersion is a measurement-disagreement feature, not a biological gait measure. MIMS/AC features are wrist movement summaries, not activity-type labels or energy expenditure. Survey-weighted Taylor linearization used; residual and weekend metrics are exploratory.'
+          out['analysis_note']='Exploratory movement-phenotype screen. Five algorithm families (seven algorithm streams, with SSL/RF and Verisense original/revised collapsed within family) form a minute-level median consensus; algorithm dispersion is a measurement-disagreement feature, not a biological gait measure. MIMS/AC features are wrist movement summaries, not activity-type labels or energy expenditure. Survey-weighted Taylor linearization used; residual and weekend metrics are exploratory.'
           outcomes={'LBDHDD':('lipid','WTMEC4',' + C(med)'),'nonHDL':('lipid','WTMEC4',' + C(med)'),'logTG':('lipid','WTFAST4',' + C(med)'),'logHOMA':('glycemic','WTFAST4',' + C(dmmed)'),'TyG':('glycemic','WTFAST4',' + C(dmmed) + C(med)'),'LBXGH':('glycemic','WTMEC4',' + C(dmmed)'),'SBP':('cardiovascular','WTMEC4',' + C(bpmed)'),'DBP':('cardiovascular','WTMEC4',' + C(bpmed)'),'BPXPLS':('cardiovascular','WTMEC4',' + C(bpmed)'),'MGDCGSZ':('muscle','WTMEC4',''),'ALMI':('muscle','WTMEC4',''),'BMXWAIST':('composition','WTMEC4','')}
           domain_cols=[c+'_cat' for c in domains]
           domain_formula=''.join(' + C('+c+')' for c in domain_cols)
