@@ -1,0 +1,50 @@
+name: Weather-stratified GPS occupancy maps
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/weather-hotspots.yml'
+permissions:
+  contents: read
+concurrency:
+  group: weather-hotspots
+  cancel-in-progress: false
+jobs:
+  maps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      PYTHONUNBUFFERED: '1'
+      SPORTS_MATCH_YEARS: '2016:2024'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas requests xarray netCDF4 scipy statsmodels patsy linearmodels pyhdfe matplotlib pyproj
+      - run: python -m py_compile analysis/weather_hotspots.py analysis/staged_analysis.py
+      - name: Extract private route cell occupancy
+        run: timeout --kill-after=30s 65m python analysis/weather_hotspots.py tracks
+      - name: Match daily rainfall
+        run: timeout --kill-after=30s 65m python analysis/staged_analysis.py prec
+      - name: Match daily mean temperature
+        run: timeout --kill-after=30s 40m python analysis/staged_analysis.py tmean
+      - name: Generate aggregate common-support maps
+        run: timeout --kill-after=30s 15m python analysis/weather_hotspots.py maps
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: weather-hotspots-aggregate
+          path: |
+            weather_hotspots/
+            staged_results/tracks/
+            staged_results/prec/
+            staged_results/tmean/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Remove private trajectory data
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/sports_private"
