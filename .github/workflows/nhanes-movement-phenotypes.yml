@@ -1,0 +1,363 @@
+name: NHANES multidimensional wrist movement phenotypes
+on:
+  push:
+    paths:
+      - '.github/workflows/nhanes-movement-phenotypes.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas scipy statsmodels requests
+      - name: Download public data and verify checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p data/csv results
+          cd data
+          base=https://physionet.org/files/minute-level-step-count-nhanes/1.0.3
+          for f in SHA256SUMS.txt subject-info.csv csv/nhanes_1440_scsslsteps.csv.xz csv/nhanes_1440_scrfsteps.csv.xz csv/nhanes_1440_PAXPREDM.csv.xz csv/nhanes_1440_PAXFLGSM.csv.xz csv/nhanes_1440_PAXMTSM.csv.xz csv/nhanes_1440_actisteps.csv.xz csv/nhanes_1440_adeptsteps.csv.xz csv/nhanes_1440_oaksteps.csv.xz csv/nhanes_1440_vssteps.csv.xz csv/nhanes_1440_vsrevsteps.csv.xz csv/nhanes_1440_AC.csv.xz; do
+            curl --fail --location --retry 4 --connect-timeout 30 --max-time 600 "$base/$f" -o "$f" || curl --fail --location --retry 3 --max-time 600 "https://physionet-open.s3.amazonaws.com/minute-level-step-count-nhanes/1.0.3/$f" -o "$f"
+          done
+          python - <<'PY'
+          import hashlib, pathlib
+          checks={}
+          for line in pathlib.Path('SHA256SUMS.txt').read_text().splitlines():
+              p=line.split(maxsplit=1)
+              if len(p)==2: checks[p[1].lstrip('*').removeprefix('./')]=p[0]
+          for p in pathlib.Path('.').rglob('*'):
+              if p.is_file() and p.name!='SHA256SUMS.txt':
+                  k=p.as_posix()
+                  expected=checks.get(k) or checks.get(p.name)
+                  assert expected, ('missing checksum', k)
+                  assert hashlib.file_digest(p.open('rb'),'sha256').hexdigest()==expected,k
+                  print('VERIFIED',k,p.stat().st_size)
+          PY
+      - name: Compute paired daily walking metrics
+        shell: bash
+        run: |
+          python - <<'PY'
+          import itertools, json
+          from collections import Counter
+          import numpy as np
+          import pandas as pd
+          from scipy.stats import spearmanr
+          keys=['SEQN','PAXDAYM','PAXDAYWM']
+          mins=[f'min_{i:04d}' for i in range(1,1441)]
+          names=['scsslsteps','scrfsteps','actisteps','adeptsteps','oaksteps','vssteps','vsrevsteps','AC','PAXPREDM','PAXFLGSM','PAXMTSM']
+          readers=[pd.read_csv(f'data/csv/nhanes_1440_{n}.csv.xz',chunksize=256,low_memory=False,**({'dtype':str,'keep_default_na':False} if n=='PAXFLGSM' else {})) for n in names]
+          flag_counts=Counter()
+          # Audit full source vocabulary before deciding how to interpret abbreviated logical values.
+          for chunk in pd.read_csv('data/csv/nhanes_1440_PAXFLGSM.csv.xz',chunksize=512,dtype=str,keep_default_na=False):
+              vals,counts=np.unique(chunk[mins].to_numpy(dtype=str),return_counts=True)
+              flag_counts.update({str(v).strip().lower():int(n) for v,n in zip(vals,counts)})
+          print('FLAG_VOCABULARY',dict(flag_counts),flush=True)
+          clean=['false','0','0.0']
+          logical=set(clean+['true','1','1.0','t','f','','nan','<na>','na','none','null'])
+          if set(flag_counts).issubset(logical) and 't' in flag_counts:
+              clean.append('f')
+          elif not set(flag_counts).issubset(logical):
+              print('Nonstandard flags excluded; no abbreviated F accepted',flush=True)
+          assert any(flag_counts.get(k,0)>0 for k in clean),'No explicitly unflagged values; inspect vocabulary'
+          rows=[]
+          seen=set()
+          mims_audit=Counter()
+          alg_names=['scsslsteps','scrfsteps','actisteps','adeptsteps','oaksteps','vssteps','vsrevsteps']
+          for blocks in itertools.zip_longest(*readers):
+              assert all(x is not None for x in blocks),'unequal row counts'
+              dct=dict(zip(names,blocks))
+              a=dct['scsslsteps'];w=dct['PAXPREDM'];f=dct['PAXFLGSM'];m=dct['PAXMTSM'];acdf=dct['AC']
+              assert all(a[keys].astype(str).equals(x[keys].astype(str)) for x in blocks[1:]),'unaligned source rows'
+              for k in a[keys[:2]].itertuples(index=False,name=None):
+                  assert k not in seen,('duplicate day',k)
+                  seen.add(k)
+              wear=w[mins].to_numpy(dtype=float)
+              flags=np.char.lower(np.char.strip(f[mins].to_numpy(dtype=str)))
+              mv=m[mins].to_numpy(dtype=float)
+              ac=acdf[mins].to_numpy(dtype=float)
+              mats={name:dct[name][mins].to_numpy(dtype=float) for name in alg_names}
+              stack=np.stack([mats[name] for name in alg_names],axis=0)
+              step_valid=np.isfinite(stack)&(stack>=0)
+              base=(wear==1)&np.isin(flags,clean)&np.isfinite(mv)&(mv>=0)
+              good=base&step_valid.all(axis=0)
+              ac_good=good&np.isfinite(ac)&(ac>=0)
+              mims_audit.update({'base_wear_unflagged_minutes':int(base.sum()),'all_seven_step_algorithms_valid_minutes':int(good.sum()),'AC_valid_minutes':int(ac_good.sum()),'missing_or_negative_mims':int((base&~(np.isfinite(mv)&(mv>=0))).sum())})
+              n=good.sum(1)
+              safe_n=np.maximum(n,1)
+              consensus=np.median(stack,axis=0)
+              v=np.where(good,mv,0)
+              av=mats['scsslsteps'];bv=mats['scrfsteps']
+              z=a[keys].copy()
+              z['wake']=n
+              z['mims']=v.sum(1)/safe_n
+              z['steps_consensus']=np.where(good,consensus,0).sum(1)
+              z['active_minutes']=(good&(consensus>0)).sum(1)
+              totals=np.stack([np.where(good,mats[name],0).sum(1) for name in alg_names],axis=0)
+              z['step_alg_cv']=np.std(totals,axis=0)/np.maximum(np.mean(totals,axis=0),1)
+              z['step_alg_range']=(np.max(totals,axis=0)-np.min(totals,axis=0))/np.maximum(np.median(totals,axis=0),1)
+              minute_mean=np.mean(stack,axis=0)
+              minute_sd=np.std(stack,axis=0)
+              active=(good&(consensus>0))
+              num=active.sum(1)
+              z['step_minute_disagreement']=np.divide(np.where(active,minute_sd/(minute_mean+1),0).sum(1),np.maximum(num,1))
+              detects=(stack>0).sum(axis=0)
+              z['step_detection_agreement']=np.divide((active&(detects>=5)).sum(1),np.maximum(num,1))
+              for alg,mat in [('ssl',av),('rf',bv)]:
+                  z[alg+'_steps']=np.where(good,mat,0).sum(1)
+                  for th in [1,20]:
+                      step=good&(mat>=th)
+                      low=good&~step
+                      k=step.sum(1)
+                      z[f'{alg}_{th}_fraction']=k/safe_n
+                      z[f'{alg}_{th}_step_mims']=np.where(step,v,0).sum(1)/safe_n
+                      z[f'{alg}_{th}_low_mims']=np.where(low,v,0).sum(1)/safe_n
+                  z[alg+'_high_fraction']=(good&(mat>=60)).sum(1)/safe_n
+              cadence_mean=np.zeros(len(a));cadence_p90=np.full(len(a),np.nan);cadence_cv=np.full(len(a),np.nan);peak30=np.full(len(a),np.nan)
+              mims_zero_mean=np.full(len(a),np.nan);mims_zero_share=np.full(len(a),np.nan);mims_active_mean=np.full(len(a),np.nan)
+              mims_cv=np.full(len(a),np.nan);mims_top10_share=np.full(len(a),np.nan)
+              ac_mean=np.full(len(a),np.nan);ac_zero_mean=np.full(len(a),np.nan);ac_zero_share=np.full(len(a),np.nan);ac_mims_corr=np.full(len(a),np.nan)
+              bout10_share=np.full(len(a),np.nan);bout10_minutes=np.full(len(a),np.nan);bout10_count=np.full(len(a),np.nan)
+              for i in range(len(a)):
+                  g=good[i];cs=consensus[i,g];mm=mv[i,g]
+                  if len(cs)==0:continue
+                  act=cs>0
+                  if act.any():
+                      cadence_mean[i]=float(cs[act].mean())
+                      cadence_p90[i]=float(np.quantile(cs[act],.90))
+                      cadence_cv[i]=float(cs[act].std()/max(cs[act].mean(),1e-9))
+                  win=np.convolve(g.astype(int),np.ones(30,dtype=int),'valid')==30
+                  roll=np.convolve(np.where(g,consensus[i],0),np.ones(30),'valid')
+                  if win.any():peak30[i]=float(roll[win].max()/30)
+                  zero=g&(consensus[i]==0);stepping=g&(consensus[i]>0)
+                  if zero.any():mims_zero_mean[i]=float(mv[i,zero].mean())
+                  if mv[i,g].sum()>0:mims_zero_share[i]=float(mv[i,zero].sum()/mv[i,g].sum())
+                  if stepping.any():mims_active_mean[i]=float(mv[i,stepping].mean())
+                  mims_cv[i]=float(mm.std()/max(mm.mean(),1e-9))
+                  k=max(1,int(np.ceil(.10*len(mm))))
+                  mims_top10_share[i]=float(np.sort(mm)[-k:].sum()/max(mm.sum(),1e-9))
+                  ag=ac_good[i]
+                  if ag.any():
+                      acv=ac[i,ag];ac_mean[i]=float(acv.mean())
+                      aczero=ag&(consensus[i]==0)
+                      if aczero.any():ac_zero_mean[i]=float(ac[i,aczero].mean())
+                      if ac[i,ag].sum()>0:ac_zero_share[i]=float(ac[i,aczero].sum()/ac[i,ag].sum())
+                      if np.std(acv)>0 and np.std(mv[i,ag])>0:ac_mims_corr[i]=float(np.corrcoef(acv,mv[i,ag])[0,1])
+                  bout=good[i]&(consensus[i]>=20)
+                  edges=np.diff(np.r_[False,bout,False].astype(int))
+                  starts=np.flatnonzero(edges==1);ends=np.flatnonzero(edges==-1);dur=ends-starts
+                  complete=(starts>0)&(ends<1440)&g[np.maximum(starts-1,0)]&g[np.minimum(ends,1439)]
+                  long=complete&(dur>=10)
+                  bout10_count[i]=int(long.sum())
+                  bout10_minutes[i]=int(dur[long].sum())
+                  if z.steps_consensus.iloc[i]>0:
+                      bsteps=0
+                      for st,en in zip(starts[long],ends[long]):bsteps+=consensus[i,st:en].sum()
+                      bout10_share[i]=float(bsteps/z.steps_consensus.iloc[i])
+              z['cadence_mean_active']=cadence_mean
+              z['cadence_p90']=cadence_p90
+              z['cadence_cv']=cadence_cv
+              z['peak30_cadence']=peak30
+              z['mims_zero_mean']=mims_zero_mean
+              z['mims_zero_share']=mims_zero_share
+              z['mims_active_mean']=mims_active_mean
+              z['mims_cv']=mims_cv
+              z['mims_top10_share']=mims_top10_share
+              z['ac_mean']=ac_mean
+              z['ac_zero_mean']=ac_zero_mean
+              z['ac_zero_share']=ac_zero_share
+              z['ac_mims_corr']=ac_mims_corr
+              z['bout10_step_share']=bout10_share
+              z['bout10_minutes']=bout10_minutes
+              z['bout10_count']=bout10_count
+              assert np.allclose(z.mims,z.ssl_1_step_mims+z.ssl_1_low_mims)
+              rows.append(z[(n>=600)&a.PAXDAYM.between(2,8)])
+          day=pd.concat(rows,ignore_index=True)
+          valid_counts=day.groupby('SEQN').size()
+          day=day[day.SEQN.isin(valid_counts[valid_counts>=3].index)].copy()
+          person=day.drop(columns=['PAXDAYM','PAXDAYWM']).groupby('SEQN').mean().reset_index()
+          person['valid_days']=day.groupby('SEQN').size().reindex(person.SEQN).to_numpy()
+          for metric in ['steps_consensus','mims','ac_mean']:
+              gg=day.groupby('SEQN')[metric]
+              person[metric+'_day_cv']=(gg.std()/gg.mean().replace(0,np.nan)).reindex(person.SEQN).to_numpy()
+          wd=day[~day.PAXDAYWM.isin([1,7])].groupby('SEQN')[['steps_consensus','mims','ac_mean']].mean().add_suffix('_weekday')
+          we=day[day.PAXDAYWM.isin([1,7])].groupby('SEQN')[['steps_consensus','mims','ac_mean']].mean().add_suffix('_weekend')
+          person=person.set_index('SEQN').join(wd).join(we).reset_index()
+          for metric in ['steps_consensus','mims','ac_mean']:
+              person[metric+'_weekend_delta_pct']=100*(person[metric+'_weekend']-person[metric+'_weekday'])/person[metric+'_weekday'].replace(0,np.nan)
+          # Step-adjusted MIMS residual: daily log MIMS conditional on consensus steps, wear time and day of week.
+          import statsmodels.api as sm
+          from patsy import dmatrix
+          day['log_steps_cons']=np.log1p(day.steps_consensus)
+          X=dmatrix('bs(log_steps_cons,df=4)+wake+C(PAXDAYWM)',day,return_type='dataframe')
+          fit=sm.OLS(np.log1p(day.mims),X).fit()
+          day['mims_step_residual']=fit.resid
+          residual=day.groupby('SEQN').mims_step_residual.mean().rename('mims_step_residual')
+          person=person.merge(residual,on='SEQN',how='left',validate='one_to_one')
+          import requests, io
+          from concurrent.futures import ThreadPoolExecutor
+          import statsmodels.formula.api as smf
+          from statsmodels.stats.multitest import multipletests
+          from scipy.stats import spearmanr
+          from requests.adapters import HTTPAdapter
+          from urllib3.util.retry import Retry
+          lean=['DXDRALE','DXDLALE','DXDRLLE','DXDLLLE']
+          spec={'DEMO':['RIDAGEYR','RIAGENDR','RIDRETH3','SDMVPSU','SDMVSTRA','WTMEC2YR','INDFMPIR'],
+                'MGX':['MGDCGSZ'],'BMX':['BMXBMI','BMXHT','BMXWAIST'],'DXX':lean,
+                'BPX':['BPXPLS','BPXSY1','BPXSY2','BPXSY3','BPXDI1','BPXDI2','BPXDI3'],'GLU':['LBXGLU','LBXIN','WTSAF2YR'],'INS':['LBXIN'],
+                'GHB':['LBXGH'],'HDL':['LBDHDD'],'TCHOL':['LBXTC'],'TRIGLY':['LBXTR','WTSAF2YR'],'SMQ':['SMQ020','SMQ040'],'BPQ':['BPQ060','BPQ090D','BPQ100D','BPQ020','BPQ040A','BPQ050A'],'DIQ':['DIQ010','DIQ050','DIQ070'],'ALQ':['ALQ101','ALQ110','ALQ120Q','ALQ120U','ALQ130'],'DR1TOT':['WTDRD1','DR1DRSTZ','DR1TKCAL','DR1TSFAT','DR1TFIBE','DR1TALCO'],'PAQ':['PAQ605','PAQ620','PAQ635','PAQ650','PAQ665']}
+          def load(task):
+              year,suffix,stem,cols=task
+              sess=requests.Session()
+              sess.mount('https://',HTTPAdapter(max_retries=Retry(total=3,backoff_factor=1,status_forcelist=[429,500,502,503,504])))
+              u=f'https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/{year}/DataFiles/{stem}_{suffix}.xpt'
+              rr=sess.get(u,timeout=90);rr.raise_for_status()
+              df=pd.read_sas(io.BytesIO(rr.content),format='xport',encoding='utf-8')
+              assert df.SEQN.is_unique
+              present=[c for c in cols if c in df]
+              print('CDC_READ',year,stem,len(df),'missing',sorted(set(cols)-set(present)),flush=True)
+              return year,stem,df[['SEQN']+present]
+          tasks=[(year,suffix,stem,cols) for year,suffix in [(2011,'G'),(2013,'H')] for stem,cols in spec.items() if not(stem=='INS' and year==2011)]
+          with ThreadPoolExecutor(max_workers=4) as pool:sources=list(pool.map(load,tasks))
+          joined=[]
+          for year in [2011,2013]:
+              z=next(d for y,k,d in sources if y==year and k=='DEMO')
+              for y,k,d in sources:
+                  if y!=year or k=='DEMO':continue
+                  overlap=[c for c in d if c!='SEQN' and c in z]
+                  z=z.merge(d.drop(columns=overlap),on='SEQN',how='left',validate='one_to_one')
+              z['cycle']=year
+              joined.append(z)
+          bio=pd.concat(joined,ignore_index=True)
+          p=person.merge(bio,on='SEQN',how='left',validate='one_to_one')
+          assert p.cycle.notna().all()
+          p['ALMI']=p[lean].sum(axis=1,min_count=4)/1000/(p.BMXHT/100)**2
+          p['logHOMA']=np.log((p.LBXGLU*p.LBXIN/405).where((p.LBXGLU>0)&(p.LBXIN>0)))
+          p['TyG']=np.log((p.LBXGLU*p.LBXTR/2).where((p.LBXGLU>0)&(p.LBXTR>0)))
+          p['smoking']=np.select([p.SMQ020==2,(p.SMQ020==1)&(p.SMQ040==3),(p.SMQ020==1)&p.SMQ040.isin([1,2])],['never','former','current'],default='unknown')
+          from patsy import dmatrices
+          from scipy.stats import t as student_t
+          assert set(['BPQ060','BPQ090D','BPQ100D','ALQ101','ALQ110','ALQ120Q','ALQ120U','ALQ130','WTDRD1','DR1DRSTZ','DR1TKCAL','DR1TSFAT','DR1TFIBE']).issubset(p)
+          p['med']=np.select([p.BPQ100D==1,(p.BPQ100D==2)|((p.BPQ090D==2)&p.BPQ100D.isna())|((p.BPQ060==2)&p.BPQ090D.isna()&p.BPQ100D.isna())],['yes','no'],default='unknown')
+          freq=p.ALQ120Q.where(p.ALQ120Q.between(0,366))*p.ALQ120U.map({1:52,2:12,3:1})
+          p['alcohol']=freq*p.ALQ130.where(p.ALQ130.between(1,95))/52
+          p.loc[(p.ALQ120Q==0)|((p.ALQ101==2)&(p.ALQ110==2)),'alcohol']=0
+          p['alcohol_log']=np.log1p(p.alcohol)
+          p['satfat_pct']=900*p.DR1TSFAT/p.DR1TKCAL
+          p['fiber_density']=1000*p.DR1TFIBE/p.DR1TKCAL
+          p['log_energy']=np.log(p.DR1TKCAL.where(p.DR1TKCAL>0))
+          p=p[p.RIDAGEYR>=20].copy()
+          out={'adult_people':len(p),'coverage':{c:int(p[c].notna().sum()) for c in ['LBDHDD','alcohol','WTDRD1','satfat_pct','fiber_density']},'medication_counts':p.med.value_counts().to_dict(),'models':[]}
+          # Design-based WLS Taylor linearization, preserving full survey stratum/PSU frame for domain estimates.
+          def survey_fit(d,formula,weight,frame,term):
+              yy,xx=dmatrices(formula,d,return_type='dataframe',NA_action='raise')
+              y=yy.to_numpy().ravel();X=xx.to_numpy()
+              w=d[weight].to_numpy(dtype=float);w=w/w.mean()
+              A=X.T@(w[:,None]*X)
+              assert np.linalg.matrix_rank(A)==A.shape[0], 'rank deficient'
+              bread=np.linalg.inv(A);coef=bread@(X.T@(w*y))
+              resid=y-X@coef
+              score=X*(w*resid)[:,None]
+              scores=pd.DataFrame(score,columns=xx.columns)
+              scores['stratum']=d.SDMVSTRA.to_numpy();scores['psu']=d.SDMVPSU.to_numpy()
+              cluster=scores.groupby(['stratum','psu']).sum().reindex(frame,fill_value=0)
+              meat=np.zeros_like(A);df=0
+              for _,g in cluster.groupby(level=0):
+                  a=g.to_numpy();m=len(a)
+                  assert m>=2,'singleton design stratum'
+                  a=a-a.mean(axis=0);meat+=m/(m-1)*(a.T@a);df+=m-1
+              cov=bread@meat@bread
+              j=xx.columns.get_loc(term);se=np.sqrt(max(0,cov[j,j]));b=coef[j]
+              crit=student_t.ppf(.975,df)
+              pval=2*student_t.sf(abs(b/se),df)
+              return {'n':len(d),'design_df':df,'beta':float(b),'se':float(se),'lo':float(b-crit*se),'hi':float(b+crit*se),'p':float(pval)}
+          # Distinguish below-screen lifetime alcohol use from confirmed zero past-year intake.
+          p['alcohol_group']=np.select([(p.ALQ101==2)&(p.ALQ110==2),p.ALQ120Q==0,p.alcohol.gt(0)],['under12_lifetime','no_past_year','current'],default='unknown')
+          p['alcohol_adjust']=p.alcohol_log.fillna(0)
+          domains=['PAQ605','PAQ620','PAQ635','PAQ650','PAQ665']
+          for col in domains:p[col+'_cat']=p[col].map({1:'yes',2:'no'})
+          full=bio[(bio.WTMEC2YR>0)&bio.RIDAGEYR.ge(20)].copy()
+          for z in [p,full]:
+              z['SDMVSTRA']=z.cycle.astype(int)*10000+z.SDMVSTRA
+              z['agegroup']=pd.cut(z.RIDAGEYR,[19,39,59,80],labels=['20-39','40-59','60+'])
+              z['WTMEC4']=z.WTMEC2YR/2
+              z['WTDR4']=z.WTDRD1/2
+          frame=pd.MultiIndex.from_frame(full[['SDMVSTRA','SDMVPSU']].dropna().drop_duplicates().rename(columns={'SDMVSTRA':'stratum','SDMVPSU':'psu'})).sort_values()
+          # Coarse poststratification to examined or reliable dietary adult respondents, not proof of no selection bias.
+          def calibrate(d,weight):
+              target=full[full[weight].gt(0)].copy()
+              if weight=='WTDR4':target=target[target.DR1DRSTZ==1]
+              k=['cycle','RIAGENDR','agegroup']
+              a=target.groupby(k,observed=True)[weight].sum()
+              b=d.groupby(k,observed=True)[weight].sum()
+              count=d.groupby(k,observed=True).size()
+              assert len(a)==len(b) and count.min()>=30
+              factor=(a/b).rename('cal_factor').reset_index()
+              q=d.merge(factor,on=k,how='left',validate='many_to_one')
+              assert q.cal_factor.notna().all()
+              q['cal_w']=q[weight]*q.cal_factor
+              return q,{'min_factor':float(q.cal_factor.min()),'max_factor':float(q.cal_factor.max()),'effective_n':float(q.cal_w.sum()**2/(q.cal_w**2).sum())}
+          # Outcomes in natural units except strictly positive skewed fasting biomarkers.
+          for z in [p,full]:
+              z['WTFAST4']=z.WTSAF2YR/2
+          p['nonHDL']=p.LBXTC-p.LBDHDD
+          p['logTG']=np.log(p.LBXTR.where(p.LBXTR>0))
+          p['logIns']=np.log(p.LBXIN.where(p.LBXIN>0))
+          p['logGlu']=np.log(p.LBXGLU.where(p.LBXGLU>0))
+          # Mean available paired valid readings, including zero DBP if recorded with valid SBP.
+          sys=[];dia=[]
+          for i in [1,2,3]:
+              a=p[f'BPXSY{i}'];b=p[f'BPXDI{i}']
+              ok=a.gt(0)&b.ge(0)&a.gt(b)
+              sys.append(a.where(ok));dia.append(b.where(ok))
+          p['SBP']=pd.concat(sys,axis=1).mean(axis=1)
+          p['DBP']=pd.concat(dia,axis=1).mean(axis=1)
+          p['bpmed']=np.select([p.BPQ050A==1,(p.BPQ050A==2)|((p.BPQ040A==2)&p.BPQ050A.isna())|((p.BPQ020==2)&p.BPQ040A.isna())],['yes','no'],default='unknown')
+          p['dmmed']=np.select([(p.DIQ050==1)|(p.DIQ070==1),p.DIQ010==2,((p.DIQ050==2)&(p.DIQ070==2))],['yes','no','no'],default='unknown')
+          out['models']=[]
+          out['analysis_note']='Exploratory movement-phenotype screen. Seven step algorithms form a minute-level median consensus; algorithm dispersion is a measurement-disagreement feature, not a biological gait measure. MIMS/AC features are wrist movement summaries, not activity-type labels or energy expenditure. Survey-weighted Taylor linearization used; residual and weekend metrics are exploratory.'
+          outcomes={'LBDHDD':('lipid','WTMEC4',' + C(med)'),'nonHDL':('lipid','WTMEC4',' + C(med)'),'logTG':('lipid','WTFAST4',' + C(med)'),'logHOMA':('glycemic','WTFAST4',' + C(dmmed)'),'TyG':('glycemic','WTFAST4',' + C(dmmed) + C(med)'),'LBXGH':('glycemic','WTMEC4',' + C(dmmed)'),'SBP':('cardiovascular','WTMEC4',' + C(bpmed)'),'DBP':('cardiovascular','WTMEC4',' + C(bpmed)'),'BPXPLS':('cardiovascular','WTMEC4',' + C(bpmed)'),'MGDCGSZ':('muscle','WTMEC4',''),'ALMI':('muscle','WTMEC4',''),'BMXWAIST':('composition','WTMEC4','')}
+          domain_cols=[c+'_cat' for c in domains]
+          domain_formula=''.join(' + C('+c+')' for c in domain_cols)
+          extra=' + C(alcohol_group) + alcohol_adjust'+domain_formula
+          p['logsteps_consensus']=np.log1p(p.steps_consensus)
+          features=['step_alg_cv','step_minute_disagreement','step_detection_agreement','cadence_p90','cadence_cv','peak30_cadence','bout10_step_share','mims_zero_mean','mims_zero_share','mims_top10_share','mims_cv','ac_zero_share','ac_mims_corr','steps_consensus_day_cv','mims_day_cv','steps_consensus_weekend_delta_pct','mims_weekend_delta_pct','mims_step_residual']
+          for feature in features:
+              ref=p.loc[p.cycle==2011,feature].dropna()
+              if len(ref)<100 or ref.std()==0:continue
+              p[feature+'_z']=(p[feature]-ref.mean())/ref.std()
+          p=p.replace([np.inf,-np.inf],np.nan)
+          for outcome,(system,weight,medextra) in outcomes.items():
+              if outcome not in p:continue
+              basecols=['logsteps_consensus','wake','RIDAGEYR','RIAGENDR','RIDRETH3','BMXBMI','BMXHT','INDFMPIR','smoking','SDMVSTRA','SDMVPSU','cycle']+domain_cols
+              q=p[p.smoking!='unknown'].dropna(subset=basecols+[outcome,weight])
+              q=q[q[weight]>0].copy()
+              if outcome=='ALMI':q=q[q.RIDAGEYR<=59].copy()
+              if len(q)<500:continue
+              base=outcome+' ~ bs(RIDAGEYR,df=4,lower_bound=20,upper_bound=80) + C(RIAGENDR) + C(RIDRETH3) + BMXHT + INDFMPIR + C(smoking) + wake + bs(logsteps_consensus,df=4,lower_bound=0,upper_bound=15) + C(cycle)'
+              if outcome!='BMXWAIST':base+=' + BMXBMI'
+              formula=base+extra+medextra
+              for feature in features:
+                  term=feature+'_z'
+                  if term not in q:continue
+                  z=q.dropna(subset=[term])
+                  if len(z)<500:continue
+                  v=survey_fit(z,formula+' + '+term,weight,frame,term)
+                  out['models'].append({'system':system,'outcome':outcome,'feature':feature,'n':v['n'],'beta':v['beta'],'se':v['se'],'lo':v['lo'],'hi':v['hi'],'p':v['p'],'design_df':v['design_df']})
+          if out['models']:
+              for m,qv in zip(out['models'],multipletests([m['p'] for m in out['models']],method='fdr_bh')[1]):m['q']=float(qv)
+          out['movement_feature_descriptives']={c:{'n':int(p[c].notna().sum()),'median':float(p[c].median()),'q25':float(p[c].quantile(.25)),'q75':float(p[c].quantile(.75))} for c in features if c in p}
+          result=json.dumps(out,indent=2,allow_nan=False)
+          open('results/mims_multisystem.json','w').write(result)
+          print('MIMS_MULTISYSTEM',json.dumps(out,allow_nan=False),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nhanes-movement-phenotypes-summary
+          path: results/
