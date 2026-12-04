@@ -154,8 +154,14 @@ def load_tracks(tmp):
     return df
 
 def get_files(record, variable):
-    r=session.get(f"https://zenodo.org/api/records/{record}",timeout=90)
-    r.raise_for_status()
+    for attempt in range(4):
+        try:
+            r=session.get(f"https://zenodo.org/api/records/{record}",timeout=90)
+            r.raise_for_status()
+            break
+        except requests.RequestException:
+            if attempt==3: raise
+            time.sleep(10*2**attempt)
     j=r.json()
     # RH and sunshine older versions: use latest linked record if metadata is same product.
     if variable in ("rh","ssd"):
