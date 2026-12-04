@@ -1,0 +1,184 @@
+name: NHANES daytime activity coupling
+on:
+  push:
+    paths:
+      - '.github/workflows/nhanes-daytime-coupling.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas scipy statsmodels requests
+      - name: Download public data and verify checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p data/csv results
+          cd data
+          base=https://physionet.org/files/minute-level-step-count-nhanes/1.0.3
+          for f in SHA256SUMS.txt subject-info.csv csv/nhanes_1440_scsslsteps.csv.xz csv/nhanes_1440_scrfsteps.csv.xz csv/nhanes_1440_PAXPREDM.csv.xz csv/nhanes_1440_PAXFLGSM.csv.xz; do
+            curl --fail --location --retry 4 --connect-timeout 30 --max-time 600 "$base/$f" -o "$f" || curl --fail --location --retry 3 --max-time 600 "https://physionet-open.s3.amazonaws.com/minute-level-step-count-nhanes/1.0.3/$f" -o "$f"
+          done
+          python - <<'PY'
+          import hashlib, pathlib
+          checks={}
+          for line in pathlib.Path('SHA256SUMS.txt').read_text().splitlines():
+              p=line.split(maxsplit=1)
+              if len(p)==2: checks[p[1].lstrip('*').removeprefix('./')]=p[0]
+          for p in pathlib.Path('.').rglob('*'):
+              if p.is_file() and p.name!='SHA256SUMS.txt':
+                  k=p.as_posix()
+                  expected=checks.get(k) or checks.get(p.name)
+                  assert expected, ('missing checksum', k)
+                  assert hashlib.file_digest(p.open('rb'),'sha256').hexdigest()==expected,k
+                  print('VERIFIED',k,p.stat().st_size)
+          PY
+      - name: Compute paired daily walking metrics
+        shell: bash
+        run: |
+          python - <<'PY'
+          import itertools, json
+          from collections import Counter
+          import numpy as np
+          import pandas as pd
+          from scipy.stats import spearmanr
+          keys=['SEQN','PAXDAYM','PAXDAYWM']
+          mins=[f'min_{i:04d}' for i in range(1,1441)]
+          names=['scsslsteps','scrfsteps','PAXPREDM','PAXFLGSM']
+          readers=[pd.read_csv(f'data/csv/nhanes_1440_{n}.csv.xz',chunksize=256,low_memory=False,**({'dtype':str,'keep_default_na':False} if n=='PAXFLGSM' else {})) for n in names]
+          flag_counts=Counter()
+          # Audit full source vocabulary before deciding how to interpret abbreviated logical values.
+          for chunk in pd.read_csv('data/csv/nhanes_1440_PAXFLGSM.csv.xz',chunksize=512,dtype=str,keep_default_na=False):
+              vals,counts=np.unique(chunk[mins].to_numpy(dtype=str),return_counts=True)
+              flag_counts.update({str(v).strip().lower():int(n) for v,n in zip(vals,counts)})
+          print('FLAG_VOCABULARY',dict(flag_counts),flush=True)
+          clean=['false','0','0.0']
+          logical=set(clean+['true','1','1.0','t','f','','nan','<na>','na','none','null'])
+          if set(flag_counts).issubset(logical) and 't' in flag_counts:
+              clean.append('f')
+          elif not set(flag_counts).issubset(logical):
+              print('Nonstandard flags excluded; no abbreviated F accepted',flush=True)
+          assert any(flag_counts.get(k,0)>0 for k in clean),'No explicitly unflagged values; inspect vocabulary'
+          rows=[]
+          seen=set()
+          windows={'am':(480,720),'pm':(840,1080),'am_alt':(540,720),'pm_alt':(780,960)}
+          for blocks in itertools.zip_longest(*readers):
+              assert all(x is not None for x in blocks)
+              a,b,w,f=blocks
+              assert all(a[keys].astype(str).equals(x[keys].astype(str)) for x in [b,w,f])
+              for k in a[keys[:2]].itertuples(index=False,name=None):
+                  assert k not in seen
+                  seen.add(k)
+              av=a[mins].to_numpy(dtype=float);bv=b[mins].to_numpy(dtype=float)
+              wear=w[mins].to_numpy(dtype=float)
+              flags=np.char.lower(np.char.strip(f[mins].to_numpy(dtype=str)))
+              good=(wear==1)&np.isin(flags,clean)&np.isfinite(av)&np.isfinite(bv)&(av>=0)&(bv>=0)
+              z=a[keys].copy()
+              z['wake']=good.sum(1)
+              for label,(lo,hi) in windows.items():
+                  g=good[:,lo:hi]; n=g.sum(1)
+                  z[label+'_n']=n
+                  for alg,mat in [('ssl',av),('rf',bv)]:
+                      z[alg+'_'+label]=np.where(g,mat[:,lo:hi],0).sum(1)
+              rows.append(z[z.PAXDAYM.between(2,8)&(z.wake>=600)])
+          day=pd.concat(rows,ignore_index=True)
+          import requests,io
+          import statsmodels.api as sm
+          from patsy import dmatrix
+          from statsmodels.stats.multitest import multipletests
+          from requests.adapters import HTTPAdapter
+          from urllib3.util.retry import Retry
+          session=requests.Session()
+          session.mount('https://',HTTPAdapter(max_retries=Retry(total=3,backoff_factor=1,status_forcelist=[429,500,502,503,504])))
+          grips=[f'MGXH{h}T{t}' for h in [1,2] for t in [1,2,3]]
+          lean=['DXDRALE','DXDLALE','DXDRLLE','DXDLLLE']
+          spec={'DEMO':['RIDAGEYR','RIAGENDR','RIDRETH3','WTMEC2YR','SDMVPSU','SDMVSTRA'],
+                'BMX':['BMXHT','BMXBMI'],'BPX':['BPXPLS'],'CBC':['LBXHGB'],
+                'DXX':lean,'MGX':['MGDCGSZ'],'GHB':['LBXGH']}
+          parts=[]
+          for year,suffix in [(2011,'G'),(2013,'H')]:
+              z=None
+              for stem,cols in spec.items():
+                  u=f'https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/{year}/DataFiles/{stem}_{suffix}.xpt'
+                  r=session.get(u,timeout=90);r.raise_for_status()
+                  d=pd.read_sas(io.BytesIO(r.content),format='xport',encoding='utf-8')
+                  assert d.SEQN.is_unique and set(cols).issubset(d.columns),(year,stem)
+                  d=d[['SEQN']+cols]
+                  z=d if z is None else z.merge(d,on='SEQN',how='left',validate='one_to_one')
+              z['cycle']=year
+              parts.append(z)
+          bio=pd.concat(parts,ignore_index=True)
+          bio['ALMI']=bio[lean].sum(axis=1,min_count=4)/1000/(bio.BMXHT/100)**2
+          day=day.merge(bio,on='SEQN',how='left',validate='many_to_one')
+          assert day.cycle.notna().all()
+          day=day[day.RIDAGEYR>=20].copy()
+          out={'adult_people_before_window_filter':int(day.SEQN.nunique()),'adult_days_before_window_filter':len(day),'models':[],'coverage':[]}
+          mods=['BPXPLS','LBXHGB','ALMI','MGDCGSZ','LBXGH']
+          def run_model(d,alg,am,pm,moderator=None):
+              # Raw steps per 1000, independently defined windows; no conditioning on daily total.
+              q=d.copy()
+              q['x']=q[alg+'_'+am]/1000
+              q['y']=q[alg+'_'+pm]/1000
+              q['am_n']=q[am+'_n']/60
+              q['pm_n']=q[pm+'_n']/60
+              if moderator:
+                  people=q.drop_duplicates('SEQN')
+                  sd=people[moderator].std()
+                  if not sd>0:return None
+                  q['m']=(q[moderator]-people[moderator].mean())/sd
+              q['xm']=q.x*q.m if moderator else 0
+              # Individual fixed effects via within transformation; interaction with stable physiological trait.
+              age=dmatrix('bs(age, df=4, include_intercept=False)-1',{'age':q.RIDAGEYR.to_numpy()},return_type='dataframe')
+              x=q[['x','am_n','pm_n']].reset_index(drop=True)
+              if moderator:
+                  x['xm']=q.xm.to_numpy()
+                  # Separate trait moderation from age, sex, BMI differences in slopes.
+                  for j in range(age.shape[1]):x[f'x_age{j}']=q.x.to_numpy()*age.iloc[:,j].to_numpy()
+                  x['x_sex']=q.x.to_numpy()*(q.RIAGENDR.to_numpy()==2)
+                  x['x_bmi']=q.x.to_numpy()*((q.BMXBMI.to_numpy()-q.BMXBMI.mean())/q.BMXBMI.std())
+              wd=pd.get_dummies(q.PAXDAYWM.astype(int),prefix='wd',drop_first=True,dtype=float).reset_index(drop=True)
+              x=pd.concat([x,wd],axis=1)
+              ids=q.SEQN.reset_index(drop=True)
+              x=x-x.groupby(ids).transform('mean')
+              y=q.y.reset_index(drop=True);y=y-y.groupby(ids).transform('mean')
+              x=x.loc[:,x.std()>1e-10]
+              if 'x' not in x or (moderator and 'xm' not in x):return None
+              model=sm.OLS(y,x).fit(cov_type='cluster',cov_kwds={'groups':ids,'use_correction':True})
+              term='xm' if moderator else 'x'
+              lo,hi=model.conf_int().loc[term]
+              return {'n_people':int(ids.nunique()),'n_days':len(q),'beta':float(model.params[term]),'lo':float(lo),'hi':float(hi),'p':float(model.pvalues[term])}
+          for cycle in [2011,2013]:
+              for am,pm in [('am','pm'),('am_alt','pm_alt')]:
+                  # At least 75% of each window clean and awake; at least 3 days with both windows.
+                  req=180 if am=='am' else 135
+                  base=day[(day.cycle==cycle)&(day[am+'_n']>=req)&(day[pm+'_n']>=req)&day.PAXDAYWM.between(1,7)].copy()
+                  base=base[base.groupby('SEQN').SEQN.transform('size')>=3]
+                  out['coverage'].append({'cycle':cycle,'window':am,'people':int(base.SEQN.nunique()),'days':len(base)})
+                  for alg in ['ssl','rf']:
+                      for moderator in [None]+mods:
+                          need=['RIDAGEYR','RIAGENDR','BMXBMI']+([moderator] if moderator else [])
+                          q=base.dropna(subset=need).copy()
+                          if moderator=='ALMI':q=q[q.RIDAGEYR<=59]
+                          q=q[q.groupby('SEQN').SEQN.transform('size')>=3]
+                          if q.SEQN.nunique()<100:continue
+                          v=run_model(q,alg,am,pm,moderator)
+                          if v:out['models'].append({'cycle':cycle,'window':am,'algorithm':alg,'moderator':moderator or 'none',**v})
+          for group in ['main','sensitivity']:
+              models=[m for m in out['models'] if (m['window']=='am')==(group=='main')]
+              if models:
+                  for m,qv in zip(models,multipletests([m['p'] for m in models],method='fdr_bh')[1]):m['q']=float(qv)
+          result=json.dumps(out,indent=2,allow_nan=False)
+          open('results/daytime_coupling.json','w').write(result)
+          print('DAYTIME_COUPLING',result,flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nhanes-daytime-coupling-summary
+          path: results/
