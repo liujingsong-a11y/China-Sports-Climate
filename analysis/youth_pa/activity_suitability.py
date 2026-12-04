@@ -113,6 +113,30 @@ from statsmodels.stats.multitest import multipletests
 from itertools import combinations
 rng=np.random.default_rng(20261204)
 meta["age_band"]=pd.cut(meta.age,[5,9,12,15,18],labels=["6-9","10-12","13-15","16-18"])
+from collections import Counter
+timeqc=Counter()
+def elapsed_seconds(t):
+    # Select a unit only when exactly one interpretation matches the documented ~60s bout.
+    if t.isna().any() or len(t)<3: return None
+    n=pd.to_numeric(t,errors="coerce")
+    choices=[]
+    if n.notna().all():
+        a=n.to_numpy(dtype=float); a=a-a[0]
+        for scale in [1.,.001,.000001,.000000001,86400.]:
+            b=a*scale
+            if 45<=b[-1]<=75 and np.all(np.diff(b)>0): choices.append(b)
+    else:
+        s=t.astype(str)
+        td=pd.to_timedelta(s,errors="coerce")
+        if td.notna().all():
+            b=td.dt.total_seconds().to_numpy(); b=b-b[0]
+            if 45<=b[-1]<=75 and np.all(np.diff(b)>0): choices.append(b)
+        if not choices:
+            dt=pd.to_datetime(s,errors="coerce",format="mixed")
+            if dt.notna().all():
+                b=(dt-dt.iloc[0]).dt.total_seconds().to_numpy()
+                if 45<=b[-1]<=75 and np.all(np.diff(b)>0): choices.append(b)
+    return choices[0] if len(choices)==1 else None
 rows=[]
 for name in ["Physical activity intensity data (10s).zip","Physical activity intensity data.zip"]:
     p=download(name,FILES[name])
@@ -128,6 +152,19 @@ for name in ["Physical activity intensity data (10s).zip","Physical activity int
             valid=np.isfinite(v)&(v>=0)
             row={"pid":pid,"activity":activity,"source":"10s" if "(10s)" in name else "raw","met":v[valid].mean(),"n_values":int(valid.sum()),"n_invalid":int((~valid).sum())}
             rows.append(row)
+            if "(10s)" not in name:
+                t=elapsed_seconds(d["time"])
+                timeqc["raw_tasks"]+=1
+                if t is not None and valid.all() and np.max(np.diff(t))<=15:
+                    timeqc["valid_elapsed"]+=1
+                    for width in [25,30]:
+                        start=t[-1]-width
+                        tx=np.r_[start,t[t>start]]
+                        yy=np.interp(tx,t,v.to_numpy(dtype=float))
+                        avg=np.trapezoid(yy,tx)/width
+                        rows.append({**row,"source":"raw_last"+str(width),"met":avg,"n_values":len(tx),"n_invalid":0})
+                else:
+                    timeqc["invalid_elapsed"]+=1
             # For 10s file, last 3 of exactly 6 recorded bins, ordered only if timestamp increases.
             if "(10s)" in name and len(d)==6 and valid.iloc[-3:].all():
                 t=d["time"]
@@ -181,3 +218,41 @@ for (src,band),g in r.groupby(["source","age_band"]):
 # Same people and tasks, raw/10s sensitivity.
 piv=m.pivot(index=["pid","activity"],columns="source",values="met")
 print("AGGREGATION_AGREEMENT",piv[["raw","10s"]].corr().to_json(),flush=True)
+
+print("TIME_QC",json.dumps(dict(timeqc)),flush=True)
+# Compare target bands as sensitivity scenarios, not validated clinical recommendations.
+from scipy.stats import binomtest
+rng2=np.random.default_rng(871)
+threshold_rows=[]; pair_rows=[]
+for src,df in m.groupby("source"):
+    if src=="10s_last3": continue
+    for band,g in [("all",df)]+[(str(b),x) for b,x in df.groupby("age_band",observed=True)]:
+        wide=g.pivot(index="pid",columns="activity",values="met").dropna()
+        if len(wide)<10 or wide.shape[1]!=13: continue
+        x=wide.to_numpy(); n,k=x.shape
+        for lo,hi in [(3,6),(4,6),(4,7),(5,7)]:
+            y=(x>=lo)&(x<hi)
+            scores=y.mean(axis=0)
+            boot=y[rng2.integers(0,n,size=(5000,n))].mean(axis=1)
+            maxes=boot==boot.max(axis=1,keepdims=True)
+            top=(maxes/maxes.sum(axis=1,keepdims=True)).mean(axis=0)
+            rr=[]
+            for j,a in enumerate(wide.columns):
+                rr.append({"activity":a,"coverage":round(float(scores[j]),4),"ci":[round(float(q),4) for q in np.quantile(boot[:,j],[.025,.975])],"cv":round(float(x[:,j].std(ddof=1)/x[:,j].mean()),4),"rank1":round(float(top[j]),4)})
+            rr.sort(key=lambda a:-a["coverage"])
+            print("TARGET",src,band,n,lo,hi,json.dumps(rr[:4]),flush=True)
+            for q in rr: threshold_rows.append({"source":src,"age_band":band,"n":n,"lo":lo,"hi":hi,**q})
+            if src=="raw" and lo==3 and hi==6:
+                pp=[]
+                for i,j in combinations(range(k),2):
+                    b=int((y[:,i]&~y[:,j]).sum()); d=int((~y[:,i]&y[:,j]).sum())
+                    p=binomtest(b,b+d,.5).pvalue if b+d else 1.
+                    delta=boot[:,i]-boot[:,j]
+                    pp.append({"band":band,"a":wide.columns[i],"b":wide.columns[j],"difference":float(scores[i]-scores[j]),"ci":[float(q) for q in np.quantile(delta,[.025,.975])],"p":p})
+                adj=multipletests([q["p"] for q in pp],method="holm")[1]
+                for q,p in zip(pp,adj):q["p_holm"]=float(p)
+                pair_rows.extend(pp)
+                names={rr[0]["activity"],rr[1]["activity"]}
+                print("TOP_PAIR",band,json.dumps([q for q in pp if {q["a"],q["b"]}==names]),flush=True)
+pd.DataFrame(threshold_rows).to_csv(OUT/"target_sensitivity.csv",index=False)
+pd.DataFrame(pair_rows).to_csv(OUT/"paired_target_coverage.csv",index=False)
