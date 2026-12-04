@@ -1,0 +1,235 @@
+name: NHANES activity physiology linkage
+on:
+  push:
+    paths:
+      - '.github/workflows/nhanes-minute-physiology.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas scipy statsmodels requests
+      - name: Download public data and verify checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p data/csv results
+          cd data
+          base=https://physionet.org/files/minute-level-step-count-nhanes/1.0.3
+          for f in SHA256SUMS.txt subject-info.csv csv/nhanes_1440_scsslsteps.csv.xz csv/nhanes_1440_scrfsteps.csv.xz csv/nhanes_1440_PAXPREDM.csv.xz csv/nhanes_1440_PAXFLGSM.csv.xz; do
+            curl --fail --location --retry 4 --connect-timeout 30 --max-time 600 "$base/$f" -o "$f" || curl --fail --location --retry 3 --max-time 600 "https://physionet-open.s3.amazonaws.com/minute-level-step-count-nhanes/1.0.3/$f" -o "$f"
+          done
+          python - <<'PY'
+          import hashlib, pathlib
+          checks={}
+          for line in pathlib.Path('SHA256SUMS.txt').read_text().splitlines():
+              p=line.split(maxsplit=1)
+              if len(p)==2: checks[p[1].lstrip('*').removeprefix('./')]=p[0]
+          for p in pathlib.Path('.').rglob('*'):
+              if p.is_file() and p.name!='SHA256SUMS.txt':
+                  k=p.as_posix()
+                  expected=checks.get(k) or checks.get(p.name)
+                  assert expected, ('missing checksum', k)
+                  assert hashlib.file_digest(p.open('rb'),'sha256').hexdigest()==expected,k
+                  print('VERIFIED',k,p.stat().st_size)
+          PY
+      - name: Compute paired daily walking metrics
+        shell: bash
+        run: |
+          python - <<'PY'
+          import itertools, json
+          from collections import Counter
+          import numpy as np
+          import pandas as pd
+          from scipy.stats import spearmanr
+          keys=['SEQN','PAXDAYM','PAXDAYWM']
+          mins=[f'min_{i:04d}' for i in range(1,1441)]
+          names=['scsslsteps','scrfsteps','PAXPREDM','PAXFLGSM']
+          readers=[pd.read_csv(f'data/csv/nhanes_1440_{n}.csv.xz',chunksize=256,low_memory=False,**({'dtype':str,'keep_default_na':False} if n=='PAXFLGSM' else {})) for n in names]
+          flag_counts=Counter()
+          # Audit full source vocabulary before deciding how to interpret abbreviated logical values.
+          for chunk in pd.read_csv('data/csv/nhanes_1440_PAXFLGSM.csv.xz',chunksize=512,dtype=str,keep_default_na=False):
+              vals,counts=np.unique(chunk[mins].to_numpy(dtype=str),return_counts=True)
+              flag_counts.update({str(v).strip().lower():int(n) for v,n in zip(vals,counts)})
+          print('FLAG_VOCABULARY',dict(flag_counts),flush=True)
+          clean=['false','0','0.0']
+          logical=set(clean+['true','1','1.0','t','f','','nan','<na>','na','none','null'])
+          if set(flag_counts).issubset(logical) and 't' in flag_counts:
+              clean.append('f')
+          elif not set(flag_counts).issubset(logical):
+              print('Nonstandard flags excluded; no abbreviated F accepted',flush=True)
+          assert any(flag_counts.get(k,0)>0 for k in clean),'No explicitly unflagged values; inspect vocabulary'
+          rows=[]
+          seen=set()
+          ids=set()
+          n_rows=0
+          n_valid=0
+          for blocks in itertools.zip_longest(*readers):
+              assert all(x is not None for x in blocks),'unequal row counts'
+              a,b,w,f=blocks
+              assert all(a[keys].astype(str).equals(x[keys].astype(str)) for x in [b,w,f]),'unaligned source rows'
+              assert all(set(mins).issubset(x.columns) for x in blocks),'missing minute fields'
+              for k in a[keys[:2]].itertuples(index=False,name=None):
+                  assert k not in seen,('duplicate day',k)
+                  seen.add(k)
+                  ids.add(k[0])
+              n_rows+=len(a)
+              av=a[mins].to_numpy(dtype=float)
+              bv=b[mins].to_numpy(dtype=float)
+              wear=w[mins].to_numpy(dtype=float)
+              flags=np.char.lower(np.char.strip(f[mins].to_numpy(dtype=str)))
+              good=(wear==1)&np.isin(flags,clean)&np.isfinite(av)&np.isfinite(bv)&(av>=0)&(bv>=0)
+              valid=(good.sum(1)>=600)&a.PAXDAYM.between(2,8).to_numpy()
+              n_valid+=int(valid.sum())
+              for i in np.flatnonzero(valid):
+                  rec=dict(zip(keys,a.iloc[i][keys]))
+                  rec['wake_minutes']=int(good[i].sum())
+                  for lab,mat in [('ssl',av),('rf',bv)]:
+                      x=mat[i]; g=good[i]
+                      for threshold in [1,20,60]:
+                          act=g&(x>=threshold)
+                          edges=np.diff(np.r_[False,act,False].astype(int))
+                          starts=np.flatnonzero(edges==1); ends=np.flatnonzero(edges==-1)
+                          dur=ends-starts
+                          # Exclude bouts touching missing or nonwake minutes from duration statistics.
+                          complete=(starts>0)&(ends<1440)&g[np.maximum(starts-1,0)]&g[np.minimum(ends,1439)]
+                          d=dur[complete]
+                          adjacent=g[:-1]&g[1:]
+                          denom=(act[:-1]&adjacent).sum()
+                          prefix=f'{lab}_{threshold}'
+                          rec[prefix+'_active_minutes']=int(act.sum())
+                          rec[prefix+'_end_probability']=float((act[:-1]&~act[1:]&adjacent).sum()/denom) if denom else np.nan
+                          rec[prefix+'_short_fraction']=float(d[d<=5].sum()/d.sum()) if d.sum() else np.nan
+                      rec[lab+'_steps']=float(x[g].sum())
+                  rows.append(rec)
+          day=pd.DataFrame(rows)
+          assert len(day)>0,'no valid days'
+          valid_counts=day.groupby('SEQN').size()
+          day=day[day.SEQN.isin(valid_counts[valid_counts>=3].index)].copy()
+          assert len(day)>0,'no eligible participants'
+          metrics=[c for c in day.columns if c not in keys]
+          person=day.groupby('SEQN')[metrics].mean()
+          for lab in ['ssl','rf']:
+              g=day.groupby('SEQN')[lab+'_steps']
+              person[lab+'_daily_cv']=g.std()/g.mean().replace(0,np.nan)
+          summary={'flag_counts':dict(flag_counts),'accepted_clean_flags':clean,'source_rows':n_rows,'source_people':len(ids),'valid_days_before_person_filter':n_valid,'eligible_people':len(person),'eligible_days':len(day),'metrics':{},'paired_spearman':{}}
+          for c in person:
+              x=person[c].dropna()
+              summary['metrics'][c]={'n':len(x),'median':float(x.median()),'q25':float(x.quantile(.25)),'q75':float(x.quantile(.75))}
+          for c in [c for c in person if c.startswith('ssl_')]:
+              other='rf_'+c[4:]
+              paired=person[[c,other]].dropna()
+              summary['paired_spearman'][c]={'n':len(paired),'rho':float(spearmanr(paired[c],paired[other]).statistic)}
+          import requests, io
+          from concurrent.futures import ThreadPoolExecutor
+          import statsmodels.formula.api as smf
+          from patsy import bs
+          from statsmodels.stats.multitest import multipletests
+          from requests.adapters import HTTPAdapter
+          from urllib3.util.retry import Retry
+          grips=[f'MGXH{h}T{t}' for h in [1,2] for t in [1,2,3]]
+          eff=[c+'E' for c in grips]
+          lean=['DXDRALE','DXDLALE','DXDRLLE','DXDLLLE']
+          spec={'DEMO':['RIDAGEYR','RIAGENDR','RIDRETH3','SDMVPSU','SDMVSTRA','WTMEC2YR','INDFMPIR'],
+                'MGX':grips+eff+['MGATHAND','MGDCGSZ'],
+                'BMX':['BMXBMI','BMXHT','BMXWT','BMXWAIST'],
+                'DXX':lean+['DXDTOPF','DXDTOLE','DXDTOBMD'],
+                'BPX':['BPXPLS']+[f'BPX{k}{i}' for k in ['SY','DI'] for i in range(1,5)],
+                'GLU':['LBXGLU','LBXIN','WTSAF2YR'],
+                'INS':['LBXIN'],
+                'GHB':['LBXGH'],'HDL':['LBDHDD'],'TCHOL':['LBXTC'],
+                'TRIGLY':['LBXTR','LBDLDL'],
+                'CBC':['LBXHGB','LBXWBCSI','LBXPLTSI','LBDNENO','LBDLYMNO'],
+                'BIOPRO':['LBXSATSI','LBXSASSI','LBXSGTSI','LBXSAL','LBXSCR','LBXSBU','LBXSUA']}
+          def load(task):
+              year,suffix,stem,cols=task
+              sess=requests.Session()
+              sess.mount('https://',HTTPAdapter(max_retries=Retry(total=3,backoff_factor=1,status_forcelist=[429,500,502,503,504])))
+              u=f'https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/{year}/DataFiles/{stem}_{suffix}.xpt'
+              try:
+                  rr=sess.get(u,timeout=60);rr.raise_for_status()
+                  df=pd.read_sas(io.BytesIO(rr.content),format='xport',encoding='utf-8')
+                  assert df.SEQN.is_unique
+                  present=[c for c in cols if c in df]
+                  print('CDC_READ',year,stem,len(df),'present',present,'missing',sorted(set(cols)-set(present)),flush=True)
+                  return year,stem,df[['SEQN']+present],None
+              except Exception as e:
+                  print('CDC_ERROR',year,stem,repr(e),flush=True)
+                  return year,stem,None,repr(e)
+          tasks=[(year,suffix,stem,cols) for year,suffix in [(2011,'G'),(2013,'H')] for stem,cols in spec.items() if not(stem=='INS' and year==2011)]
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              sources=list(pool.map(load,tasks))
+          joined=[]
+          errors=[]
+          for year in [2011,2013]:
+              z=next((d for y,k,d,e in sources if y==year and k=='DEMO'),None)
+              assert z is not None,'DEMO required'
+              for y,k,d,e in sources:
+                  if y!=year or k=='DEMO':continue
+                  if d is None:
+                      errors.append({'year':y,'file':k,'error':e});continue
+                  overlap=[c for c in d if c!='SEQN' and c in z]
+                  z=z.merge(d.drop(columns=overlap),on='SEQN',how='left',validate='one_to_one')
+              z['cycle']=year
+              joined.append(z)
+          bio=pd.concat(joined,ignore_index=True)
+          assert bio.SEQN.is_unique
+          p=person.reset_index().merge(bio,on='SEQN',how='left',validate='one_to_one')
+          assert len(p)==len(person)
+          assert p.cycle.notna().all(),'Unmatched participant IDs'
+          coverage={c:int(p[c].notna().sum()) for c in bio if c!='SEQN'}
+          for c in grips+eff+lean+['MGDCGSZ','MGATHAND','BMXHT','BMXBMI','LBXGLU','LBXIN','LBXTR','LBXGH','BPXPLS']:
+              if c not in p:p[c]=np.nan
+          valid=(p[grips].notna().all(axis=1)&(p[grips]>0).all(axis=1))
+          strict=valid&(p[eff]==1).all(axis=1)
+          a=p[grips[:3]].to_numpy(dtype=float);b=p[grips[3:]].to_numpy(dtype=float)
+          with np.errstate(divide='ignore',invalid='ignore'):
+              p['grip_cv']=100*(np.std(a,axis=1,ddof=1)/np.mean(a,axis=1)+np.std(b,axis=1,ddof=1)/np.mean(b,axis=1))/2
+              p['grip_change']=100*((a[:,2]-a[:,0])/a[:,0]+(b[:,2]-b[:,0])/b[:,0])/2
+              p['grip_asymmetry']=100*np.abs(np.max(a,axis=1)-np.max(b,axis=1))/np.maximum(np.max(a,axis=1),np.max(b,axis=1))
+              p['grip_mean']=(np.mean(a,axis=1)+np.mean(b,axis=1))/2
+          p.loc[~valid,['grip_cv','grip_change','grip_asymmetry','grip_mean']]=np.nan
+          p['ALM']=p[lean].sum(axis=1,min_count=4)/1000
+          p['ALMI']=p.ALM/(p.BMXHT/100)**2
+          p['HOMA_IR']=p.LBXGLU*p.LBXIN/405
+          p['TyG']=np.log((p.LBXGLU*p.LBXTR/2).where((p.LBXGLU>0)&(p.LBXTR>0)))
+          summary['physiology']={'matched':len(p),'download_errors':errors,'coverage':coverage,'complete_grip':int(valid.sum()),'strict_grip':int(strict.sum()),'strict_adult_grip':int((strict&(p.RIDAGEYR>=20)).sum()),'derived_coverage':{c:int(p[c].notna().sum()) for c in ['ALMI','HOMA_IR','TyG']},'cycle_coverage':{str(y):{'n':int((p.cycle==y).sum()),'strict_grip':int((strict&(p.cycle==y)).sum())} for y in [2011,2013]},'models':[]}
+          # Exploratory adults; complete maximal effort trials; adjust for mean grip (not maximum, to avoid shared extreme), total steps, wake time and age spline.
+          q=p[strict&(p.RIDAGEYR>=20)].copy()
+          for lab in ['ssl','rf']:
+              for exposure in [f'{lab}_daily_cv',f'{lab}_20_short_fraction']:
+                  for y in [2011,2013]:
+                      cols=[exposure,f'{lab}_steps','wake_minutes','grip_mean','grip_cv','grip_change','grip_asymmetry','RIDAGEYR','RIAGENDR','BMXBMI','MGATHAND']
+                      d=q[q.cycle==y][cols].replace([np.inf,-np.inf],np.nan).dropna()
+                      if len(d)<100:continue
+                      d['x']=(d[exposure]-d[exposure].mean())/d[exposure].std()
+                      d['logsteps']=np.log1p(d[f'{lab}_steps'])
+                      for outcome in ['grip_cv','grip_change','grip_asymmetry']:
+                          model=smf.ols(f'{outcome} ~ x + bs(RIDAGEYR,df=4) + C(RIAGENDR) + BMXBMI + grip_mean + logsteps + wake_minutes + C(MGATHAND)',data=d).fit(cov_type='HC3')
+                          lo,hi=model.conf_int().loc['x']
+                          summary['physiology']['models'].append({'cycle':y,'algorithm':lab,'exposure':exposure,'outcome':outcome,'n':int(model.nobs),'beta':float(model.params['x']),'lo':float(lo),'hi':float(hi),'p':float(model.pvalues['x'])})
+          models=summary['physiology']['models']
+          if models:
+              adj=multipletests([m['p'] for m in models],method='fdr_bh')[1]
+              for m,pv in zip(models,adj):m['q']=float(pv)
+          print('PHYSIOLOGY_SUMMARY',json.dumps(summary['physiology'],default=str),flush=True)
+          # Exploratory unweighted estimates, not nationally representative.
+          def safe(x):
+              if isinstance(x,dict): return {k:safe(v) for k,v in x.items()}
+              if isinstance(x,float) and not np.isfinite(x): return None
+              return x
+          out=json.dumps(safe(summary),indent=2,allow_nan=False)
+          open('results/summary.json','w').write(out)
+          print(out)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nhanes-physiology-summary
+          path: results/
