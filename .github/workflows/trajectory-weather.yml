@@ -87,7 +87,7 @@ jobs:
         run: |
           mkdir -p staged_results/prec
           set +e
-          timeout --kill-after=30s 35m python analysis/staged_analysis.py prec
+          timeout --kill-after=30s 65m python analysis/staged_analysis.py prec
           status=$?
           printf '{"exit_code":%s}\n' "$status" > staged_results/prec/stage_exit.json
           if [ -d "$RUNNER_TEMP/sports_private" ]; then
@@ -147,7 +147,7 @@ jobs:
         run: |
           mkdir -p staged_results/tmax
           set +e
-          timeout --kill-after=30s 25m python analysis/staged_analysis.py tmax
+          timeout --kill-after=30s 35m python analysis/staged_analysis.py tmax
           status=$?
           printf '{"exit_code":%s}\n' "$status" > staged_results/tmax/stage_exit.json
           if [ -d "$RUNNER_TEMP/sports_private" ]; then
@@ -167,7 +167,7 @@ jobs:
         run: |
           mkdir -p staged_results/tmin
           set +e
-          timeout --kill-after=30s 25m python analysis/staged_analysis.py tmin
+          timeout --kill-after=30s 35m python analysis/staged_analysis.py tmin
           status=$?
           printf '{"exit_code":%s}\n' "$status" > staged_results/tmin/stage_exit.json
           if [ -d "$RUNNER_TEMP/sports_private" ]; then
