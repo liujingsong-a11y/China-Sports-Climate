@@ -271,8 +271,28 @@ jobs:
               yy,xx=dmatrices(formula,d,return_type='dataframe',NA_action='raise')
               y=yy.to_numpy().ravel();X=xx.to_numpy()
               w=d[weight].to_numpy(dtype=float);w=w/w.mean()
+              # Scale columns before checking rank; normal equations amplify conditioning.
+              # Keep the exposure only if identifiable conditional on every nuisance column.
+              from scipy.linalg import qr
+              names=list(xx.columns)
+              j0=names.index(term)
+              scale=np.sqrt(np.sum(w[:,None]*X**2,axis=0))
+              scale=np.where(scale>0,scale,1.)
+              Xs=X/scale
+              Xw=Xs*np.sqrt(w[:,None])
+              nuisance=[k for k in range(len(names)) if k!=j0]
+              _,R,piv=qr(Xw[:,nuisance],mode='economic',pivoting=True)
+              diag=np.abs(np.diag(R))
+              tol=max(Xw.shape)*np.finfo(float).eps*max(diag.max(),1.)
+              keep=[nuisance[k] for k in piv[:int((diag>tol).sum())]]
+              coef_n=np.linalg.lstsq(Xw[:,keep],Xw[:,j0],rcond=None)[0]
+              if np.linalg.norm(Xw[:,j0]-Xw[:,keep]@coef_n)<1e-8:
+                  raise ValueError('Nonidentifiable exposure: '+term)
+              keep=sorted(keep+[j0])
+              dropped=[names[k] for k in range(len(names)) if k not in keep]
+              xx=xx.iloc[:,keep]
+              X=Xs[:,keep]
               A=X.T@(w[:,None]*X)
-              assert np.linalg.matrix_rank(A)==A.shape[0], 'rank deficient'
               bread=np.linalg.inv(A);coef=bread@(X.T@(w*y))
               resid=y-X@coef
               score=X*(w*resid)[:,None]
@@ -285,10 +305,10 @@ jobs:
                   assert m>=2,'singleton design stratum'
                   a=a-a.mean(axis=0);meat+=m/(m-1)*(a.T@a);df+=m-1
               cov=bread@meat@bread
-              j=xx.columns.get_loc(term);se=np.sqrt(max(0,cov[j,j]));b=coef[j]
+              j=xx.columns.get_loc(term);se=np.sqrt(max(0,cov[j,j]))/scale[j0];b=coef[j]/scale[j0]
               crit=student_t.ppf(.975,df)
               pval=2*student_t.sf(abs(b/se),df)
-              return {'n':len(d),'design_df':df,'beta':float(b),'se':float(se),'lo':float(b-crit*se),'hi':float(b+crit*se),'p':float(pval)}
+              return {'n':len(d),'design_df':df,'beta':float(b),'se':float(se),'lo':float(b-crit*se),'hi':float(b+crit*se),'p':float(pval),'dropped_nuisance':dropped}
           # Distinguish below-screen lifetime alcohol use from confirmed zero past-year intake.
           p['alcohol_group']=np.select([(p.ALQ101==2)&(p.ALQ110==2),p.ALQ120Q==0,p.alcohol.gt(0)],['under12_lifetime','no_past_year','current'],default='unknown')
           p['alcohol_adjust']=p.alcohol_log.fillna(0)
@@ -380,6 +400,7 @@ jobs:
               rows=[]
               for year in [2011,2013]:
                   d=z[z.cycle==year].copy()
+                  print('FIT',outcome,alg,tag,year,terms,len(d),flush=True)
                   fr=frame[frame.get_level_values(0)//10000==year]
                   for term in terms:
                       v=survey_fit(d,formula+' + '+' + '.join(terms),weight,fr,term)
