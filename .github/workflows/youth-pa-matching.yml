@@ -1,0 +1,27 @@
+name: Youth PA individual matching
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'analysis/youth_pa/matching.py'
+      - '.github/workflows/youth-pa-matching.yml'
+permissions:
+  contents: read
+jobs:
+  analysis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests pandas numpy scipy statsmodels openpyxl scikit-learn
+      - run: python -m py_compile analysis/youth_pa/matching.py
+      - run: python analysis/youth_pa/matching.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: youth-pa-matching-aggregate
+          path: youth_matching_results/
+          retention-days: 7
