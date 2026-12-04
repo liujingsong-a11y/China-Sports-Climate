@@ -1,0 +1,221 @@
+name: NHANES HDL survey robustness
+on:
+  push:
+    paths:
+      - '.github/workflows/nhanes-hdl-robustness.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas scipy statsmodels requests
+      - name: Download public data and verify checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p data/csv results
+          cd data
+          base=https://physionet.org/files/minute-level-step-count-nhanes/1.0.3
+          for f in SHA256SUMS.txt subject-info.csv csv/nhanes_1440_scsslsteps.csv.xz csv/nhanes_1440_scrfsteps.csv.xz csv/nhanes_1440_PAXPREDM.csv.xz csv/nhanes_1440_PAXFLGSM.csv.xz csv/nhanes_1440_PAXMTSM.csv.xz; do
+            curl --fail --location --retry 4 --connect-timeout 30 --max-time 600 "$base/$f" -o "$f" || curl --fail --location --retry 3 --max-time 600 "https://physionet-open.s3.amazonaws.com/minute-level-step-count-nhanes/1.0.3/$f" -o "$f"
+          done
+          python - <<'PY'
+          import hashlib, pathlib
+          checks={}
+          for line in pathlib.Path('SHA256SUMS.txt').read_text().splitlines():
+              p=line.split(maxsplit=1)
+              if len(p)==2: checks[p[1].lstrip('*').removeprefix('./')]=p[0]
+          for p in pathlib.Path('.').rglob('*'):
+              if p.is_file() and p.name!='SHA256SUMS.txt':
+                  k=p.as_posix()
+                  expected=checks.get(k) or checks.get(p.name)
+                  assert expected, ('missing checksum', k)
+                  assert hashlib.file_digest(p.open('rb'),'sha256').hexdigest()==expected,k
+                  print('VERIFIED',k,p.stat().st_size)
+          PY
+      - name: Compute paired daily walking metrics
+        shell: bash
+        run: |
+          python - <<'PY'
+          import itertools, json
+          from collections import Counter
+          import numpy as np
+          import pandas as pd
+          from scipy.stats import spearmanr
+          keys=['SEQN','PAXDAYM','PAXDAYWM']
+          mins=[f'min_{i:04d}' for i in range(1,1441)]
+          names=['scsslsteps','scrfsteps','PAXPREDM','PAXFLGSM','PAXMTSM']
+          readers=[pd.read_csv(f'data/csv/nhanes_1440_{n}.csv.xz',chunksize=256,low_memory=False,**({'dtype':str,'keep_default_na':False} if n=='PAXFLGSM' else {})) for n in names]
+          flag_counts=Counter()
+          # Audit full source vocabulary before deciding how to interpret abbreviated logical values.
+          for chunk in pd.read_csv('data/csv/nhanes_1440_PAXFLGSM.csv.xz',chunksize=512,dtype=str,keep_default_na=False):
+              vals,counts=np.unique(chunk[mins].to_numpy(dtype=str),return_counts=True)
+              flag_counts.update({str(v).strip().lower():int(n) for v,n in zip(vals,counts)})
+          print('FLAG_VOCABULARY',dict(flag_counts),flush=True)
+          clean=['false','0','0.0']
+          logical=set(clean+['true','1','1.0','t','f','','nan','<na>','na','none','null'])
+          if set(flag_counts).issubset(logical) and 't' in flag_counts:
+              clean.append('f')
+          elif not set(flag_counts).issubset(logical):
+              print('Nonstandard flags excluded; no abbreviated F accepted',flush=True)
+          assert any(flag_counts.get(k,0)>0 for k in clean),'No explicitly unflagged values; inspect vocabulary'
+          rows=[]
+          seen=set()
+          mims_audit=Counter()
+          for blocks in itertools.zip_longest(*readers):
+              assert all(x is not None for x in blocks)
+              a,b,w,f,m=blocks
+              assert all(a[keys].astype(str).equals(x[keys].astype(str)) for x in [b,w,f,m])
+              for k in a[keys[:2]].itertuples(index=False,name=None):
+                  assert k not in seen, ('duplicate day',k)
+                  seen.add(k)
+              av=a[mins].to_numpy(dtype=float);bv=b[mins].to_numpy(dtype=float)
+              wear=w[mins].to_numpy(dtype=float)
+              flags=np.char.lower(np.char.strip(f[mins].to_numpy(dtype=str)))
+              mv=m[mins].to_numpy(dtype=float)
+              base=(wear==1)&np.isin(flags,clean)&np.isfinite(av)&np.isfinite(bv)&(av>=0)&(bv>=0)
+              good=base&np.isfinite(mv)&(mv>=0)
+              mims_audit.update({'base_minutes':int(base.sum()),'missing_or_negative_mims':int((base&~good).sum())})
+              n=good.sum(1)
+              safe_n=np.maximum(n,1)
+              v=np.where(good,mv,0)
+              z=a[keys].copy()
+              z['wake']=n
+              z['mims']=v.sum(1)/safe_n
+              for alg,mat in [('ssl',av),('rf',bv)]:
+                  z[alg+'_steps']=np.where(good,mat,0).sum(1)
+                  for th in [1,10,20,30,40]:
+                      step=good&(mat>=th)
+                      low=good&~step
+                      k=step.sum(1)
+                      z[f'{alg}_{th}_fraction']=k/safe_n
+                      z[f'{alg}_{th}_step_mims']=np.where(step,v,0).sum(1)/safe_n
+                      z[f'{alg}_{th}_low_mims']=np.where(low,v,0).sum(1)/safe_n
+                  z[alg+'_high_fraction']=(good&(mat>=60)).sum(1)/safe_n
+              assert np.allclose(z.mims,z.ssl_1_step_mims+z.ssl_1_low_mims)
+              rows.append(z[(n>=600)&a.PAXDAYM.between(2,8)])
+          day=pd.concat(rows,ignore_index=True)
+          valid_counts=day.groupby('SEQN').size()
+          day=day[day.SEQN.isin(valid_counts[valid_counts>=3].index)].copy()
+          person=day.drop(columns=['PAXDAYM','PAXDAYWM']).groupby('SEQN').mean().reset_index()
+          person['valid_days']=day.groupby('SEQN').size().reindex(person.SEQN).to_numpy()
+          import requests, io
+          from concurrent.futures import ThreadPoolExecutor
+          import statsmodels.formula.api as smf
+          from statsmodels.stats.multitest import multipletests
+          from scipy.stats import spearmanr
+          from requests.adapters import HTTPAdapter
+          from urllib3.util.retry import Retry
+          lean=['DXDRALE','DXDLALE','DXDRLLE','DXDLLLE']
+          spec={'DEMO':['RIDAGEYR','RIAGENDR','RIDRETH3','SDMVPSU','SDMVSTRA','WTMEC2YR','INDFMPIR'],
+                'MGX':['MGDCGSZ'],'BMX':['BMXBMI','BMXHT','BMXWAIST'],'DXX':lean,
+                'BPX':['BPXPLS'],'GLU':['LBXGLU','LBXIN','WTSAF2YR'],'INS':['LBXIN'],
+                'GHB':['LBXGH'],'HDL':['LBDHDD'],'TRIGLY':['LBXTR'],'SMQ':['SMQ020','SMQ040'],'BPQ':['BPQ060','BPQ090D','BPQ100D'],'ALQ':['ALQ101','ALQ110','ALQ120Q','ALQ120U','ALQ130'],'DR1TOT':['WTDRD1','DR1DRSTZ','DR1TKCAL','DR1TSFAT','DR1TFIBE','DR1TALCO']}
+          def load(task):
+              year,suffix,stem,cols=task
+              sess=requests.Session()
+              sess.mount('https://',HTTPAdapter(max_retries=Retry(total=3,backoff_factor=1,status_forcelist=[429,500,502,503,504])))
+              u=f'https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/{year}/DataFiles/{stem}_{suffix}.xpt'
+              rr=sess.get(u,timeout=90);rr.raise_for_status()
+              df=pd.read_sas(io.BytesIO(rr.content),format='xport',encoding='utf-8')
+              assert df.SEQN.is_unique
+              present=[c for c in cols if c in df]
+              print('CDC_READ',year,stem,len(df),'missing',sorted(set(cols)-set(present)),flush=True)
+              return year,stem,df[['SEQN']+present]
+          tasks=[(year,suffix,stem,cols) for year,suffix in [(2011,'G'),(2013,'H')] for stem,cols in spec.items() if not(stem=='INS' and year==2011)]
+          with ThreadPoolExecutor(max_workers=4) as pool:sources=list(pool.map(load,tasks))
+          joined=[]
+          for year in [2011,2013]:
+              z=next(d for y,k,d in sources if y==year and k=='DEMO')
+              for y,k,d in sources:
+                  if y!=year or k=='DEMO':continue
+                  overlap=[c for c in d if c!='SEQN' and c in z]
+                  z=z.merge(d.drop(columns=overlap),on='SEQN',how='left',validate='one_to_one')
+              z['cycle']=year
+              joined.append(z)
+          bio=pd.concat(joined,ignore_index=True)
+          p=person.merge(bio,on='SEQN',how='left',validate='one_to_one')
+          assert p.cycle.notna().all()
+          p['ALMI']=p[lean].sum(axis=1,min_count=4)/1000/(p.BMXHT/100)**2
+          p['logHOMA']=np.log((p.LBXGLU*p.LBXIN/405).where((p.LBXGLU>0)&(p.LBXIN>0)))
+          p['TyG']=np.log((p.LBXGLU*p.LBXTR/2).where((p.LBXGLU>0)&(p.LBXTR>0)))
+          p['smoking']=np.select([p.SMQ020==2,(p.SMQ020==1)&(p.SMQ040==3),(p.SMQ020==1)&p.SMQ040.isin([1,2])],['never','former','current'],default='unknown')
+          from patsy import dmatrices
+          from scipy.stats import t as student_t
+          assert set(['BPQ060','BPQ090D','BPQ100D','ALQ101','ALQ110','ALQ120Q','ALQ120U','ALQ130','WTDRD1','DR1DRSTZ','DR1TKCAL','DR1TSFAT','DR1TFIBE']).issubset(p)
+          p['med']=np.select([p.BPQ100D==1,(p.BPQ100D==2)|((p.BPQ090D==2)&p.BPQ100D.isna())|((p.BPQ060==2)&p.BPQ090D.isna()&p.BPQ100D.isna())],['yes','no'],default='unknown')
+          freq=p.ALQ120Q.where(p.ALQ120Q.between(0,366))*p.ALQ120U.map({1:52,2:12,3:1})
+          p['alcohol']=freq*p.ALQ130.where(p.ALQ130.between(1,95))/52
+          p.loc[(p.ALQ120Q==0)|((p.ALQ101==2)&(p.ALQ110==2)),'alcohol']=0
+          p['alcohol_log']=np.log1p(p.alcohol)
+          p['satfat_pct']=900*p.DR1TSFAT/p.DR1TKCAL
+          p['fiber_density']=1000*p.DR1TFIBE/p.DR1TKCAL
+          p['log_energy']=np.log(p.DR1TKCAL.where(p.DR1TKCAL>0))
+          p=p[p.RIDAGEYR>=20].copy()
+          out={'adult_people':len(p),'coverage':{c:int(p[c].notna().sum()) for c in ['LBDHDD','alcohol','WTDRD1','satfat_pct','fiber_density']},'medication_counts':p.med.value_counts().to_dict(),'models':[]}
+          # Design-based WLS Taylor linearization, preserving full survey stratum/PSU frame for domain estimates.
+          def survey_fit(d,formula,weight,frame,term):
+              yy,xx=dmatrices(formula,d,return_type='dataframe',NA_action='raise')
+              y=yy.to_numpy().ravel();X=xx.to_numpy()
+              w=d[weight].to_numpy(dtype=float);w=w/w.mean()
+              A=X.T@(w[:,None]*X)
+              assert np.linalg.matrix_rank(A)==A.shape[0], 'rank deficient'
+              bread=np.linalg.inv(A);coef=bread@(X.T@(w*y))
+              resid=y-X@coef
+              score=X*(w*resid)[:,None]
+              scores=pd.DataFrame(score,columns=xx.columns)
+              scores['stratum']=d.SDMVSTRA.to_numpy();scores['psu']=d.SDMVPSU.to_numpy()
+              cluster=scores.groupby(['stratum','psu']).sum().reindex(frame,fill_value=0)
+              meat=np.zeros_like(A);df=0
+              for _,g in cluster.groupby(level=0):
+                  a=g.to_numpy();m=len(a)
+                  assert m>=2,'singleton design stratum'
+                  a=a-a.mean(axis=0);meat+=m/(m-1)*(a.T@a);df+=m-1
+              cov=bread@meat@bread
+              j=xx.columns.get_loc(term);se=np.sqrt(max(0,cov[j,j]));b=coef[j]
+              crit=student_t.ppf(.975,df)
+              pval=2*student_t.sf(abs(b/se),df)
+              return {'n':len(d),'design_df':df,'beta':float(b),'se':float(se),'lo':float(b-crit*se),'hi':float(b+crit*se),'p':float(pval)}
+          for alg in ['ssl','rf']:
+              for th in [1,10,20,30,40]:
+                  d=p.rename(columns={alg+'_steps':'steps',f'{alg}_{th}_fraction':'step_fraction',alg+'_high_fraction':'high_fraction',f'{alg}_{th}_step_mims':'step_mims',f'{alg}_{th}_low_mims':'low_mims'}).copy()
+                  d['logsteps']=np.log1p(d.steps)
+                  # Constant discovery-cycle scaling, same across survey and dietary models.
+                  ref=d[d.cycle==2011]
+                  for c in ['step_mims','low_mims']:
+                      d[c+'_z']=(d[c]-ref[c].mean())/ref[c].std()
+                  common=['LBDHDD','logsteps','step_fraction','high_fraction','step_mims_z','low_mims_z','wake','RIDAGEYR','RIAGENDR','RIDRETH3','BMXBMI','BMXHT','INDFMPIR','smoking','SDMVSTRA','SDMVPSU']
+                  base='LBDHDD ~ bs(RIDAGEYR,df=4,lower_bound=20,upper_bound=80) + C(RIAGENDR) + C(RIDRETH3) + BMXBMI + BMXHT + INDFMPIR + C(smoking) + wake + bs(logsteps,df=4,lower_bound=0,upper_bound=15) + step_fraction + high_fraction + step_mims_z + low_mims_z'
+                  extras=['med','alcohol_log','log_energy','satfat_pct','fiber_density']
+                  for cy in [2011,2013]:
+                      # PSU frame from original MEC examined participants, not only accelerometer complete cases.
+                      full=bio[(bio.cycle==cy)&(bio.WTMEC2YR>0)]
+                      frame=pd.MultiIndex.from_frame(full[['SDMVSTRA','SDMVPSU']].dropna().drop_duplicates().rename(columns={'SDMVSTRA':'stratum','SDMVPSU':'psu'})).sort_values()
+                      q=d[(d.cycle==cy)&(d.smoking!='unknown')].replace([np.inf,-np.inf],np.nan)
+                      q0=q.dropna(subset=common+['WTMEC2YR']);q0=q0[q0.WTMEC2YR>0]
+                      q1=q0.dropna(subset=extras+['WTDRD1','DR1DRSTZ'])
+                      q1=q1[(q1.med!='unknown')&(q1.WTDRD1>0)&(q1.DR1DRSTZ==1)]
+                      for label,data,formula,weight in [('MEC',q0,base,'WTMEC2YR'),('diet_same_sample_base',q1,base,'WTDRD1'),('diet_med_alcohol',q1,base+' + C(med) + alcohol_log + log_energy + satfat_pct + fiber_density','WTDRD1')]:
+                          if len(data)<100:continue
+                          v=survey_fit(data,formula,weight,frame,'low_mims_z')
+                          out['models'].append({'algorithm':alg,'threshold':th,'cycle':cy,'model':label,**v})
+          # Correct all thresholds/algorithms/cycles within each model specification. HDL is selected from earlier exploration.
+          for label in ['MEC','diet_same_sample_base','diet_med_alcohol']:
+              mm=[m for m in out['models'] if m['model']==label]
+              if mm:
+                  for m,q in zip(mm,multipletests([m['p'] for m in mm],method='fdr_bh')[1]):m['q']=float(q)
+          result=json.dumps(out,indent=2,allow_nan=False)
+          open('results/hdl_robustness.json','w').write(result)
+          print('HDL_ROBUSTNESS',json.dumps(out,allow_nan=False),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nhanes-hdl-robustness-summary
+          path: results/
