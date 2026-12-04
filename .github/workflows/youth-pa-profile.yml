@@ -1,0 +1,27 @@
+name: Youth PA activity profile
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'analysis/youth_pa/activity_profile.py'
+      - '.github/workflows/youth-pa-profile.yml'
+permissions:
+  contents: read
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests pandas numpy scipy statsmodels openpyxl scikit-learn
+      - run: python -m py_compile analysis/youth_pa/activity_profile.py
+      - run: python analysis/youth_pa/activity_profile.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: youth-pa-profile-aggregate
+          path: youth_profile_results/
+          retention-days: 7
