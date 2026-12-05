@@ -43,7 +43,12 @@ jobs:
           assert meta.get('version')==3
           for f in meta['files']:
               dest=P/pathlib.Path(f['name']).name
-              with requests.get(f['downloadUrl'],stream=True,timeout=(30,600)) as r:
+              if dest.name not in ['participants.xlsx','IMU_signals.zip','gait_parameters_3_class.csv','raw_IMU_signals_description.txt','gait_parameters_description.txt']:continue
+              url=f.get('download_url') or f.get('downloadUrl')
+              if not url and f.get('id'):url=f"https://api.figshare.com/v2/file/download/{f['id']}"
+              assert url, ('no download URL',list(f))
+              print('DOWNLOADING',dest.name,flush=True)
+              with requests.get(url,stream=True,timeout=(30,600)) as r:
                   r.raise_for_status()
                   h=hashlib.md5()
                   with dest.open('wb') as out:
@@ -85,6 +90,8 @@ jobs:
           }
           sheets=pd.ExcelFile(xlsx).sheet_names
           print('SHEETS',sheets,flush=True)
+          for p in files:
+              if p.name.lower().endswith('_description.txt'):print('DATA_DICTIONARY',p.name,p.read_text(errors='replace'),flush=True)
           candidates=[]
           for sh in sheets:
               for header in range(8):
