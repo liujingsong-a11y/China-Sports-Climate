@@ -69,10 +69,10 @@ def bootstrap(q,rows,xy,seed,B=999):
     for _,z in q.groupby(["year","month"],sort=True):
         cnt=z.groupby("group").size().reindex([0,1],fill_value=0)
         if cnt.min()<5:continue
-        dates=sorted(z.date.unique()); di={d:i for i,d in enumerate(dates)}
+        dates=sorted(z.date.unique()); di={pd.Timestamp(d):i for i,d in enumerate(dates)}
         n=np.zeros((len(dates),2)); a=np.zeros((len(dates),2,ncell))
         for r in z.itertuples():
-            j=di[r.date.to_datetime64()];g=int(r.group);n[j,g]+=1
+            j=di[pd.Timestamp(r.date)];g=int(r.group);n[j,g]+=1
             for c in r.cells:
                 k=key.get(c)
                 if k is not None:a[j,g,k]+=1
