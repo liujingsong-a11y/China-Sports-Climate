@@ -3,7 +3,29 @@ Participant-level bootstrap; no clinical recovery criteria implied."""
 import pandas as pd, numpy as np, json, sys
 from pathlib import Path
 root=Path(sys.argv[1]); out=Path(sys.argv[2]); out.mkdir(exist_ok=True,parents=True)
-def read(p): return pd.read_csv(p,sep=None,engine='python')
+def read(p):
+ with p.open('r',encoding='utf-8-sig',errors='replace') as f: header=f.readline()
+ sep=max([';',',','\t'],key=header.count)
+ d=pd.read_csv(p,sep=sep,encoding='utf-8-sig',low_memory=False)
+ d.columns=[str(x).strip().strip('"').strip() for x in d.columns]
+ aliases={'timestamp':'Timestamp','datetime':'Timestamp','date/time':'Timestamp','glycemia':'Glycemia','glycaemia':'Glycemia','glucose':'Glycemia','time':'Time','date':'Date','duration':'Duration','carbs':'Carbs','qrs':'QRS','rr':'RR','hr':'HR','note':'Note','data':'Data'}
+ d=d.rename(columns={x:aliases.get(x.casefold(),x) for x in d.columns})
+ if p.name.endswith('_CGM.csv'):
+  if 'Timestamp' not in d and 'Date' in d: d=d.rename(columns={'Date':'Timestamp'})
+  if 'Timestamp' not in d and 'Time' in d: d=d.rename(columns={'Time':'Timestamp'})
+  if 'Glycemia' not in d:
+   hits=[x for x in d.columns if any(k in x.casefold() for k in ('glucose','glycemia','glycaemia'))]
+   if len(hits)==1: d=d.rename(columns={hits[0]:'Glycemia'})
+  required=['Timestamp','Glycemia']
+ elif p.name.endswith('_meals.csv'):
+  if 'Time' not in d and 'Timestamp' in d: d=d.rename(columns={'Timestamp':'Time'})
+  if 'Time' not in d and 'Date' in d: d=d.rename(columns={'Date':'Time'})
+  required=['Time','Carbs']
+ elif p.name.endswith('_HR.csv'): required=['QRS','RR','HR']
+ elif p.name.endswith('_activities.csv'): required=['Date','Duration']
+ else: required=[]
+ if any(x not in d for x in required): raise ValueError(f'{p.name.split("_")[-1]} schema: {list(d.columns)}; requires {required}')
+ return d
 def time(s): return pd.to_datetime(s,errors='coerce',format='mixed')
 def num(s): return pd.to_numeric(s,errors='coerce')
 M=pd.Timedelta(minutes=1)
@@ -12,7 +34,7 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
  s=f.name; person=s[:3]
  try:
   a=read(f/(s+'_activities.csv')); a['st']=time(a.Date); a['en']=a.st+pd.to_timedelta(a.Duration,errors='coerce'); a=a.dropna(subset=['st','en']).sort_values('st')
-  g=read(f/(s+'_CGM.csv')); g['t']=time(g.Timestamp); g['v']=num(g.Glycemia); g=g.dropna(subset=['t','v']); g=g[g.v.between(2,25)].groupby('t').v.median()
+  g=read(f/(s+'_CGM.csv')); g['t']=time(g.Timestamp); g['v']=num(g.Glycemia); g=g.dropna(subset=['t','v']); g=g[g.v.between(2,25)].groupby('t').v.median().sort_index()
   meal=read(f/(s+'_meals.csv')); meal['t']=time(meal.Time); meal['c']=num(meal.Carbs)
   if not meal.t.notna().any(): raise ValueError('no meal timestamps')
   parts=[]
@@ -33,7 +55,7 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
   def bins(anchor,edges):
    vals=[]
    for l,u in zip(edges[:-1],edges[1:]):
-    lo=anchor+l*M; hi=anchor+u*M; x=h.loc[(h.index>=lo)&(h.index<hi)]; y=g.loc[(g.index>=lo)&(g.index<hi)]
+    lo=anchor+l*M; hi=anchor+u*M; x=h.iloc[h.index.searchsorted(lo):h.index.searchsorted(hi)]; y=g.iloc[g.index.searchsorted(lo):g.index.searchsorted(hi)]
     vals.append((x.hr.median() if x.rr.sum()>=.7*(u-l)*60000 else np.nan,y.median() if len(y) else np.nan))
    return np.array(vals)
   for i,r in a.iterrows():
@@ -47,7 +69,7 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
    if reason: audit.append(dict(key,reason=reason)); continue
    b=bins(st,np.arange(-30,1,5)); z=bins(en,np.arange(0,61,5)); ok=np.isfinite(z[6:]).all(axis=1)
    if (np.isfinite(b).sum(axis=0)<5).any() or ok.sum()<5: audit.append(dict(key,reason='paired coverage')); continue
-   bh,bg=np.nanmedian(b,axis=0); x=h.loc[(h.index>=st)&(h.index<en)]; coverage=x.rr.sum()/(dur*60000)
+   bh,bg=np.nanmedian(b,axis=0); x=h.iloc[h.index.searchsorted(st):h.index.searchsorted(en)]; coverage=x.rr.sum()/(dur*60000)
    carbs=meal.loc[(meal.t>=st-180*M)&(meal.t<st),'c']
    rec=dict(key,duration=dur,base_hr=bh,base_g=bg,carbs=carbs.sum(min_count=1) if len(carbs) else 0.,vt1=vt1,dose=x.loc[x.hr>vt1,'rr'].sum()/x.rr.sum() if np.isfinite(vt1) and coverage>=.7 else np.nan)
    for hb in (5,10,15):
