@@ -1,0 +1,204 @@
+name: FRAILPOL independent construct validation
+on:
+  push:
+    paths:
+      - '.github/workflows/frailpol-construct-validation.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas scipy scikit-learn statsmodels openpyxl requests
+      - name: Download pinned public dataset and run validation
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: |
+          python - <<'PY'
+          import pathlib, requests, hashlib, zipfile, re, json, io, collections
+          import numpy as np, pandas as pd
+          from scipy.signal import butter,sosfiltfilt,welch,correlate
+          from sklearn.model_selection import KFold
+          from sklearn.preprocessing import StandardScaler,OneHotEncoder
+          from sklearn.compose import ColumnTransformer
+          from sklearn.pipeline import make_pipeline
+          from sklearn.impute import SimpleImputer
+          from sklearn.linear_model import Ridge,LogisticRegression
+          from sklearn.metrics import average_precision_score,roc_auc_score
+          from statsmodels.stats.multitest import multipletests
+          P=pathlib.Path('data'); P.mkdir(exist_ok=True)
+          O=pathlib.Path('results'); O.mkdir(exist_ok=True)
+          def norm(s):return re.sub(r'[^a-z0-9]+','',str(s).lower())
+          def get(url):
+              r=requests.get(url,timeout=(30,600));r.raise_for_status();return r
+          meta=get('https://api.figshare.com/v2/articles/29315771/versions/3').json()
+          print('DATASET',meta.get('title'),meta.get('version'),meta.get('license'),flush=True)
+          print('FILES',[(f['name'],f['size'],f.get('computed_md5')) for f in meta['files']],flush=True)
+          assert meta.get('version')==3
+          for f in meta['files']:
+              dest=P/pathlib.Path(f['name']).name
+              with requests.get(f['downloadUrl'],stream=True,timeout=(30,600)) as r:
+                  r.raise_for_status()
+                  h=hashlib.md5()
+                  with dest.open('wb') as out:
+                      for chunk in r.iter_content(1024*1024):
+                          if chunk:out.write(chunk);h.update(chunk)
+              assert dest.stat().st_size==f['size']
+              expected=f.get('computed_md5') or f.get('supplied_md5')
+              if expected:assert h.hexdigest()==expected
+              print('VERIFIED',dest.name,dest.stat().st_size,flush=True)
+          # recursively unpack zip files, reject unsafe archive paths
+          seen=set()
+          while True:
+              todo=[p for p in P.rglob('*.zip') if p not in seen]
+              if not todo:break
+              for z in todo:
+                  seen.add(z);target=z.parent/(z.stem+'_unpacked');target.mkdir(exist_ok=True)
+                  with zipfile.ZipFile(z) as a:
+                      assert all((target/x.filename).resolve().is_relative_to(target.resolve()) for x in a.infolist())
+                      a.extractall(target)
+          files=list(P.rglob('*'))
+          print('FILE_TYPES',dict(collections.Counter(x.suffix for x in files if x.is_file())),flush=True)
+          def unique(name):
+              x=[p for p in files if p.name.lower()==name.lower()]
+              assert len(x)==1,(name,[str(p) for p in x]);return x[0]
+          xlsx=unique('participants.xlsx')
+          def pick(cols,aliases,optional=False):
+              hits=[c for c in cols if norm(c) in aliases]
+              if len(hits)==1:return hits[0]
+              if optional and len(hits)==0:return None
+              raise ValueError(('ambiguous/missing column',aliases,hits,[str(c) for c in cols]))
+          alias={
+          'id':['pid','participantid','participant','id','patientid','subjectid','no','nr'],
+          'age':['age','ageyears','ageyear','agey','ageyr','ageyrs'],
+          'sex':['sex','gender','sexmf','gendermf','genderfm','sex01','gender01'],
+          'bmi':['bmi','bmikgm2','bodymassindex','bodymassindexkgm2'],
+          'tug':['tug','tugs','tugsec','tugseconds','tugtest','tugtests','tugtime','tugtimes','timedupandgo','timedupandgos','tugtestsec','tugtestsseconds'],
+          'grip':['gs','gskg','gripstrength','gripstrengthkg','handgrip','handgripstrength','handgripstrengthkg','musclestrength','musclestrengthkg','maxgripstrength','gripmax'],
+          'site':['site','place','placeofresearch','location','researchplace','placeofstudy'],
+          }
+          sheets=pd.ExcelFile(xlsx).sheet_names
+          print('SHEETS',sheets,flush=True)
+          candidates=[]
+          for sh in sheets:
+              for header in range(8):
+                  a=pd.read_excel(xlsx,sheet_name=sh,header=header)
+                  if header==0:print('HEADER',sh,[str(c) for c in a.columns],flush=True)
+                  try:
+                      mapping={k:pick(a.columns,v,optional=k in ['grip','site']) for k,v in alias.items()}
+                      candidates.append((sh,header,a,mapping));break
+                  except ValueError:pass
+          assert len(candidates)==1,('metadata schema must be verified',len(candidates))
+          sh,header,a,mapping=candidates[0];print('METADATA_MAPPING',mapping,flush=True)
+          d=pd.DataFrame({k:a[v] for k,v in mapping.items() if v is not None})
+          for k in ['id','age','bmi','tug','grip','site']:
+              if k in d:d[k]=pd.to_numeric(d[k],errors='coerce')
+          d=d.dropna(subset=['id']);assert (d.id%1==0).all();d.id=d.id.astype(int);assert d.id.is_unique
+          d['sex']=d.sex.astype(str).str.strip().str.lower().replace({'nan':np.nan,'nd':np.nan,'':np.nan})
+          print('SEX_COUNTS',d.sex.value_counts(dropna=False).to_dict(),flush=True)
+          assert d.sex.nunique()<=3
+          g=pd.read_csv(unique('gait_parameters_3_class.csv'))
+          assert g.participant_id.is_unique
+          cols=['spatial_left_gait velocity [m/s]','spatial_right_gait velocity [m/s]']
+          g['ankle_speed']=g[cols].apply(pd.to_numeric,errors='coerce').mean(axis=1,skipna=False)
+          g=g.rename(columns={'participant_id':'id'})
+          d=d.merge(g[['id','ankle_speed']],on='id',validate='one_to_one')
+          # Fixed first 5 s (500 consecutive packets) of each wrist, no whole-trial length or time-to-end.
+          # Norm of high-pass vector acceleration; 2-s Welch windows. Spectral periodicity is NOT cadence.
+          def features(x):
+              a=x[['Acc_X','Acc_Y','Acc_Z']].to_numpy(float)[:500]
+              pc=x.PacketCounter.to_numpy()[:500]
+              if len(a)!=500 or not np.isfinite(a).all() or not np.isfinite(pc).all():return None
+              if not np.all(np.mod(np.diff(pc),65536)==1):return None
+              a=sosfiltfilt(butter(2,.25,fs=100,btype='highpass',output='sos'),a,axis=0)
+              mag=np.linalg.norm(a,axis=1)
+              rms=np.sqrt(np.mean(mag**2));p90=np.quantile(mag,.9)
+              f,p=welch(a,fs=100,nperseg=200,noverlap=100,nfft=512,axis=0)
+              p=p.sum(axis=1);band=(f>=.5)&(f<=5);rh=(f>=.5)&(f<=3)
+              if p[band].sum()<=0 or p[rh].sum()<=0:return None
+              q=p[band]/p[band].sum();peak=f[rh][np.argmax(p[rh])]
+              # normalized autocorrelation summed across three vector axes
+              aa=a-a.mean(axis=0)
+              ac=sum(correlate(aa[:,j],aa[:,j],mode='full',method='fft')[len(aa)-1:] for j in range(3))
+              if ac[0]<=0:return None
+              return dict(rms=rms,p90=p90,peak=peak,periodic_power=p[rh].sum()/p[band].sum(),entropy=-np.sum(q*np.log(q+1e-15))/np.log(len(q)),autocorr=np.max(ac[33:201]/ac[0]))
+          rows={};bad=collections.Counter()
+          for p in files:
+              m=re.fullmatch(r'(\d+)[-_](left|right)[ _-]wrist\.csv',p.name,re.I)
+              if not m:continue
+              pid,side=int(m[1]),m[2].lower()
+              assert (pid,side) not in rows,('duplicate wrist',pid,side)
+              x=pd.read_csv(p)
+              if not set(['PacketCounter','Acc_X','Acc_Y','Acc_Z']).issubset(x):raise ValueError(('sensor schema',list(x.columns)))
+              feat=features(x)
+              if feat is None:bad[side]+=1;continue
+              rows[pid,side]=feat
+          print('WRIST_QC',len(rows),dict(bad),flush=True)
+          assert len(rows)>800,'Unexpected wrist coverage'
+          w=[]
+          for pid in sorted({k[0] for k in rows}):
+              if (pid,'left') not in rows or (pid,'right') not in rows:continue
+              l,r=rows[pid,'left'],rows[pid,'right']
+              w.append(dict(id=pid,**{s+'_'+k:v for s,vals in [('left',l),('right',r)] for k,v in vals.items()},**{k:(l[k]+r[k])/2 for k in l}))
+          w=pd.DataFrame(w);d=d.merge(w,on='id',validate='one_to_one')
+          # Recording completion after 5s is required to avoid padding or duration leakage.
+          d=d[d.age.ge(60)&d.tug.gt(5)&d.bmi.gt(0)&d.sex.notna()].copy()
+          print('COHORT',len(d),'tug_summary',d.tug.describe().to_dict(),'age_summary',d.age.describe().to_dict(),flush=True)
+          assert len(d)>=300
+          base=['age','sex','bmi','rms','p90']
+          extra=['peak','periodic_power','entropy','autocorr']
+          # Continuous outcomes: stopwatch TUG (log seconds); ankle-derived speed (same task, not criterion gold standard).
+          # Clinical comparison and single wrist robustness. Predefined folds at participant level.
+          scenarios=[('tug','main',base,base+extra),('ankle_speed','main',base,base+extra)]
+          if 'grip' in d:scenarios.append(('tug','grip_adjusted',base+['grip'],base+['grip']+extra))
+          for s in ['left','right']:
+              b=['age','sex','bmi',s+'_rms',s+'_p90'];scenarios.append(('tug',s+'_only',b,b+[s+'_'+k for k in extra]))
+          out=[]
+          def fit_predict(x,y,cols,tr,te,weights):
+              num=[k for k in cols if k!='sex']
+              pre=ColumnTransformer([('num',make_pipeline(SimpleImputer(strategy='median'),StandardScaler()),num),('sex',OneHotEncoder(handle_unknown='ignore'),['sex'])])
+              model=make_pipeline(pre,Ridge(alpha=10))
+              model.fit(x.iloc[tr][cols],y[tr],ridge__sample_weight=weights[tr])
+              return model.predict(x.iloc[te][cols])
+          def stat(y,a,b,w):
+              mean=np.average(y,weights=w);den=np.average((y-mean)**2,weights=w)
+              mae=lambda p:np.average(abs(y-p),weights=w)
+              r2=lambda p:1-np.average((y-p)**2,weights=w)/den
+              return np.array([mae(a),mae(b),mae(a)-mae(b),r2(a),r2(b),r2(b)-r2(a)])
+          for outcome,scenario,b,c in scenarios:
+              x=d.dropna(subset=[outcome]+(['grip'] if 'grip' in b else [])).reset_index(drop=True)
+              x=x[x[outcome]>0].reset_index(drop=True)
+              y=np.log(x[outcome].to_numpy()) if outcome=='tug' else x[outcome].to_numpy()
+              folds=list(KFold(5,shuffle=True,random_state=20261205).split(x))
+              def evaluate(weight):
+                  aa=np.full(len(x),np.nan);bb=aa.copy()
+                  for tr,te in folds:
+                      tr=tr[weight[tr]>0]
+                      aa[te]=fit_predict(x,y,b,tr,te,weight);bb[te]=fit_predict(x,y,c,tr,te,weight)
+                  return stat(y,aa,bb,weight)
+              point=evaluate(np.ones(len(x)));rng=np.random.default_rng(20261205)
+              boot=[]
+              for i in range(399):
+                  weight=np.bincount(rng.integers(0,len(x),len(x)),minlength=len(x))
+                  boot.append(evaluate(weight))
+              boot=np.asarray(boot)
+              for j,key in enumerate(['MAE_base','MAE_added','MAE_gain','R2_base','R2_added','R2_gain']):
+                  lo,hi=np.quantile(boot[:,j],[.025,.975]);p=(1+np.sum(abs(boot[:,j]-point[j])>=abs(point[j])))/400 if key.endswith('gain') else np.nan
+                  out.append(dict(outcome=outcome,scenario=scenario,n=len(x),metric=key,value=point[j],lo=lo,hi=hi,p=p,n_boot=len(boot)))
+              print('DONE',outcome,scenario,len(x),flush=True)
+          res=pd.DataFrame(out);ix=res.scenario.eq('main')&res.metric.str.endswith('gain');res['q']=np.nan
+          res.loc[ix,'q']=multipletests(res.loc[ix,'p'],method='fdr_bh')[1]
+          res.to_csv(O/'construct_validation.csv',index=False)
+          print('CORE_RESULTS',res.to_string(index=False),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frailpol-construct-validation
+          path: results/
