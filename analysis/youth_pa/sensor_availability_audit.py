@@ -149,7 +149,10 @@ with zipfile.ZipFile(p) as z:
         assert pid in ids and act in set(m.activity)
         records.append({"pid":pid,"activity":act,"site":site})
 a=pd.DataFrame(records)
-assert len(a)==11713 and not a.duplicated().any()
+print("SENSOR_KEY_QC",json.dumps({"archive_rows":len(a),"expected_archive_rows":11713,"duplicate_keys":int(a.duplicated().sum()),"unique_keys":int(len(a.drop_duplicates()))}),flush=True)
+assert len(a)==11713
+# Multiple files at one key count as one presence, never as multiple valid waveforms.
+a=a.drop_duplicates().copy()
 sites=sorted(a.site.unique())
 assert len(sites)==9 and sum("damaged" in s for s in sites)==1
 print("SENSOR_SITE_COUNTS",a.site.value_counts().to_json(),flush=True)
