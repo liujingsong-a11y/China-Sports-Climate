@@ -1,0 +1,757 @@
+name: NHANES signal allocation versus conventional cadence
+on:
+  push:
+    paths:
+      - '.github/workflows/nhanes-signal-vs-traditional-cadence.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas scipy statsmodels requests scikit-learn
+      - name: Install survey survival analysis dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends r-base r-cran-survey r-cran-survival
+      - name: Download public data and verify checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p data/csv results
+          cd data
+          base=https://physionet.org/files/minute-level-step-count-nhanes/1.0.3
+          for f in SHA256SUMS.txt subject-info.csv csv/nhanes_1440_scsslsteps.csv.xz csv/nhanes_1440_scrfsteps.csv.xz csv/nhanes_1440_PAXPREDM.csv.xz csv/nhanes_1440_PAXFLGSM.csv.xz csv/nhanes_1440_PAXMTSM.csv.xz csv/nhanes_1440_actisteps.csv.xz csv/nhanes_1440_adeptsteps.csv.xz csv/nhanes_1440_oaksteps.csv.xz csv/nhanes_1440_vssteps.csv.xz csv/nhanes_1440_vsrevsteps.csv.xz csv/nhanes_1440_AC.csv.xz; do
+            curl --fail --location --retry 4 --connect-timeout 30 --max-time 600 "$base/$f" -o "$f" || curl --fail --location --retry 3 --max-time 600 "https://physionet-open.s3.amazonaws.com/minute-level-step-count-nhanes/1.0.3/$f" -o "$f"
+          done
+          python - <<'PY'
+          import hashlib, pathlib
+          checks={}
+          for line in pathlib.Path('SHA256SUMS.txt').read_text().splitlines():
+              p=line.split(maxsplit=1)
+              if len(p)==2: checks[p[1].lstrip('*').removeprefix('./')]=p[0]
+          for p in pathlib.Path('.').rglob('*'):
+              if p.is_file() and p.name!='SHA256SUMS.txt':
+                  k=p.as_posix()
+                  expected=checks.get(k) or checks.get(p.name)
+                  assert expected, ('missing checksum', k)
+                  assert hashlib.file_digest(p.open('rb'),'sha256').hexdigest()==expected,k
+                  print('VERIFIED',k,p.stat().st_size)
+          PY
+      - name: Compute paired daily walking metrics
+        shell: bash
+        run: |
+          python - <<'PY'
+          import itertools, json
+          from collections import Counter
+          import numpy as np
+          import pandas as pd
+          from scipy.stats import spearmanr
+          keys=['SEQN','PAXDAYM','PAXDAYWM']
+          mins=[f'min_{i:04d}' for i in range(1,1441)]
+          names=['scsslsteps','scrfsteps','actisteps','adeptsteps','oaksteps','vssteps','vsrevsteps','AC','PAXPREDM','PAXFLGSM','PAXMTSM']
+          readers=[pd.read_csv(f'data/csv/nhanes_1440_{n}.csv.xz',chunksize=256,low_memory=False,**({'dtype':str,'keep_default_na':False} if n=='PAXFLGSM' else {})) for n in names]
+          flag_counts=Counter()
+          # Audit full source vocabulary before deciding how to interpret abbreviated logical values.
+          for chunk in pd.read_csv('data/csv/nhanes_1440_PAXFLGSM.csv.xz',chunksize=512,dtype=str,keep_default_na=False):
+              vals,counts=np.unique(chunk[mins].to_numpy(dtype=str),return_counts=True)
+              flag_counts.update({str(v).strip().lower():int(n) for v,n in zip(vals,counts)})
+          print('FLAG_VOCABULARY',dict(flag_counts),flush=True)
+          clean=['false','0','0.0']
+          logical=set(clean+['true','1','1.0','t','f','','nan','<na>','na','none','null'])
+          if set(flag_counts).issubset(logical) and 't' in flag_counts:
+              clean.append('f')
+          elif not set(flag_counts).issubset(logical):
+              print('Nonstandard flags excluded; no abbreviated F accepted',flush=True)
+          assert any(flag_counts.get(k,0)>0 for k in clean),'No explicitly unflagged values; inspect vocabulary'
+          rows=[]
+          seen=set()
+          mims_audit=Counter()
+          raw_names=['scsslsteps','scrfsteps','actisteps','adeptsteps','oaksteps','vssteps','vsrevsteps']
+          alg_names=['actilife','adept','oak','stepcount','verisense']
+          for blocks in itertools.zip_longest(*readers):
+              assert all(x is not None for x in blocks),'unequal row counts'
+              dct=dict(zip(names,blocks))
+              a=dct['scsslsteps'];w=dct['PAXPREDM'];f=dct['PAXFLGSM'];m=dct['PAXMTSM'];acdf=dct['AC']
+              assert all(a[keys].astype(str).equals(x[keys].astype(str)) for x in blocks[1:]),'unaligned source rows'
+              for k in a[keys[:2]].itertuples(index=False,name=None):
+                  assert k not in seen,('duplicate day',k)
+                  seen.add(k)
+              wear=w[mins].to_numpy(dtype=float)
+              flags=np.char.lower(np.char.strip(f[mins].to_numpy(dtype=str)))
+              mv=m[mins].to_numpy(dtype=float)
+              ac=acdf[mins].to_numpy(dtype=float)
+              raw_mats={name:dct[name][mins].to_numpy(dtype=float) for name in raw_names}
+              mats={'actilife':raw_mats['actisteps'],'adept':raw_mats['adeptsteps'],'oak':raw_mats['oaksteps'],'stepcount':np.nanmedian(np.stack([raw_mats['scsslsteps'],raw_mats['scrfsteps']],axis=0),axis=0),'verisense':np.nanmedian(np.stack([raw_mats['vssteps'],raw_mats['vsrevsteps']],axis=0),axis=0)}
+              stack=np.stack([mats[name] for name in alg_names],axis=0)
+              raw_stack=np.stack([raw_mats[name] for name in raw_names],axis=0)
+              step_valid=np.isfinite(stack)&(stack>=0)
+              raw_valid=np.isfinite(raw_stack)&(raw_stack>=0)
+              base=(wear==1)&np.isin(flags,clean)&np.isfinite(mv)&(mv>=0)
+              good=base&step_valid.all(axis=0)&raw_valid.all(axis=0)
+              ac_good=good&np.isfinite(ac)&(ac>=0)
+              mims_audit.update({'base_wear_unflagged_minutes':int(base.sum()),'all_five_algorithm_families_and_seven_streams_valid_minutes':int(good.sum()),'AC_valid_minutes':int(ac_good.sum()),'missing_or_negative_mims':int((base&~(np.isfinite(mv)&(mv>=0))).sum())})
+              n=good.sum(1)
+              safe_n=np.maximum(n,1)
+              consensus=np.median(stack,axis=0)
+              v=np.where(good,mv,0)
+              av=raw_mats['scsslsteps'];bv=raw_mats['scrfsteps']
+              z=a[keys].copy()
+              z['wake']=n
+              z['mims']=v.sum(1)/safe_n
+              z['steps_consensus']=np.where(good,consensus,0).sum(1)
+              z['active_minutes']=(good&(consensus>0)).sum(1)
+              totals=np.stack([np.where(good,mats[name],0).sum(1) for name in alg_names],axis=0)
+              z['step_alg_cv']=np.std(totals,axis=0)/np.maximum(np.mean(totals,axis=0),1)
+              z['step_alg_range']=(np.max(totals,axis=0)-np.min(totals,axis=0))/np.maximum(np.median(totals,axis=0),1)
+              minute_mean=np.mean(stack,axis=0)
+              minute_sd=np.std(stack,axis=0)
+              active=(good&(consensus>0))
+              num=active.sum(1)
+              z['step_minute_disagreement']=np.divide(np.where(active,minute_sd/(minute_mean+1),0).sum(1),np.maximum(num,1))
+              detects=(stack>0).sum(axis=0)
+              z['step_detection_agreement']=np.divide((active&(detects>=3)).sum(1),np.maximum(num,1))
+              for alg,mat in [('ssl',av),('rf',bv)]:
+                  z[alg+'_steps']=np.where(good,mat,0).sum(1)
+                  for th in [1,20]:
+                      step=good&(mat>=th)
+                      low=good&~step
+                      k=step.sum(1)
+                      z[f'{alg}_{th}_fraction']=k/safe_n
+                      z[f'{alg}_{th}_step_mims']=np.where(step,v,0).sum(1)/safe_n
+                      z[f'{alg}_{th}_low_mims']=np.where(low,v,0).sum(1)/safe_n
+                  z[alg+'_high_fraction']=(good&(mat>=60)).sum(1)/safe_n
+                  # All algorithm families use the identical valid minutes and wrist-signal totals.
+              for alg,mat in [('consensus',consensus)]+list(mats.items()):
+                  for label,mask in [('zero',mat==0),('low',(mat>0)&(mat<60)),('high',mat>=60)]:
+                      z[f'{alg}_part_{label}']=np.where(good&mask,mv,0).sum(1)/safe_n
+                  z[f'{alg}_total_steps']=np.where(good,mat,0).sum(1)
+                  zeros=(good&(mat==0)).sum(1)
+                  z[f'{alg}_zero_minutes']=zeros
+                  z[f'{alg}_zero_mean']=np.divide(np.where(good&(mat==0),mv,0).sum(1),zeros,out=np.full(len(a),np.nan),where=zeros>0)
+              assert np.allclose(z.mims,z.consensus_part_zero+z.consensus_part_low+z.consensus_part_high)
+              cadence_mean=np.zeros(len(a));cadence_p90=np.full(len(a),np.nan);cadence_cv=np.full(len(a),np.nan);peak30=np.full(len(a),np.nan)
+              mims_zero_mean=np.full(len(a),np.nan);mims_zero_share=np.full(len(a),np.nan);mims_active_mean=np.full(len(a),np.nan)
+              mims_cv=np.full(len(a),np.nan);mims_top10_share=np.full(len(a),np.nan)
+              ac_mean=np.full(len(a),np.nan);ac_zero_mean=np.full(len(a),np.nan);ac_zero_share=np.full(len(a),np.nan);ac_mims_corr=np.full(len(a),np.nan)
+              bout10_share=np.full(len(a),np.nan);bout10_minutes=np.full(len(a),np.nan);bout10_count=np.full(len(a),np.nan)
+              for i in range(len(a)):
+                  g=good[i];cs=consensus[i,g];mm=mv[i,g]
+                  if len(cs)==0:continue
+                  act=cs>0
+                  if act.any():
+                      cadence_mean[i]=float(cs[act].mean())
+                      cadence_p90[i]=float(np.quantile(cs[act],.90))
+                      cadence_cv[i]=float(cs[act].std()/max(cs[act].mean(),1e-9))
+                  win=np.convolve(g.astype(int),np.ones(30,dtype=int),'valid')==30
+                  roll=np.convolve(np.where(g,consensus[i],0),np.ones(30),'valid')
+                  if win.any():peak30[i]=float(roll[win].max()/30)
+                  zero=g&(consensus[i]==0);stepping=g&(consensus[i]>0)
+                  if zero.any():mims_zero_mean[i]=float(mv[i,zero].mean())
+                  if mv[i,g].sum()>0:mims_zero_share[i]=float(mv[i,zero].sum()/mv[i,g].sum())
+                  if stepping.any():mims_active_mean[i]=float(mv[i,stepping].mean())
+                  mims_cv[i]=float(mm.std()/max(mm.mean(),1e-9))
+                  k=max(1,int(np.ceil(.10*len(mm))))
+                  mims_top10_share[i]=float(np.sort(mm)[-k:].sum()/max(mm.sum(),1e-9))
+                  ag=ac_good[i]
+                  if ag.any():
+                      acv=ac[i,ag];ac_mean[i]=float(acv.mean())
+                      aczero=ag&(consensus[i]==0)
+                      if aczero.any():ac_zero_mean[i]=float(ac[i,aczero].mean())
+                      if ac[i,ag].sum()>0:ac_zero_share[i]=float(ac[i,aczero].sum()/ac[i,ag].sum())
+                      if np.std(acv)>0 and np.std(mv[i,ag])>0:ac_mims_corr[i]=float(np.corrcoef(acv,mv[i,ag])[0,1])
+                  bout=good[i]&(consensus[i]>=20)
+                  edges=np.diff(np.r_[False,bout,False].astype(int))
+                  starts=np.flatnonzero(edges==1);ends=np.flatnonzero(edges==-1);dur=ends-starts
+                  complete=(starts>0)&(ends<1440)&g[np.maximum(starts-1,0)]&g[np.minimum(ends,1439)]
+                  long=complete&(dur>=10)
+                  bout10_count[i]=int(long.sum())
+                  bout10_minutes[i]=int(dur[long].sum())
+                  if z.steps_consensus.iloc[i]>0:
+                      bsteps=0
+                      for st,en in zip(starts[long],ends[long]):bsteps+=consensus[i,st:en].sum()
+                      bout10_share[i]=float(bsteps/z.steps_consensus.iloc[i])
+              z['cadence_mean_active']=cadence_mean
+              z['cadence_p90']=cadence_p90
+              z['cadence_cv']=cadence_cv
+              z['peak30_cadence']=peak30
+              z['mims_zero_mean']=mims_zero_mean
+              z['mims_zero_share']=mims_zero_share
+              z['mims_active_mean']=mims_active_mean
+              z['mims_cv']=mims_cv
+              z['mims_top10_share']=mims_top10_share
+              z['ac_mean']=ac_mean
+              z['ac_zero_mean']=ac_zero_mean
+              z['ac_zero_share']=ac_zero_share
+              z['ac_mims_corr']=ac_mims_corr
+              z['bout10_step_share']=bout10_share
+              z['bout10_minutes']=bout10_minutes
+              z['bout10_count']=bout10_count
+              assert np.allclose(z.mims,z.ssl_1_step_mims+z.ssl_1_low_mims)
+              # Concentration describes the amplitude distribution, not temporal clustering.
+              # Explicitly estimate time ordering by comparing observed high-high adjacency
+              # with the random permutation expectation conditional on high-minute count.
+              for quant in [5,10,20]:
+                  conc=np.full(len(a),np.nan);clust=np.full(len(a),np.nan)
+                  for i in range(len(a)):
+                      g=good[i];mm=mv[i,g];nn=len(mm)
+                      if nn<600 or mm.sum()<=0:continue
+                      k=max(1,int(np.ceil(nn*quant/100)))
+                      conc[i]=float(np.partition(mm,nn-k)[nn-k:].sum()/mm.sum())
+                      hi=g&(mv[i]>=np.quantile(mm,1-quant/100))
+                      nh=int(hi.sum())
+                      adjacent=int((g[:-1]&g[1:]).sum())
+                      observed=int((hi[:-1]&hi[1:]).sum())
+                      expected=adjacent*nh*(nh-1)/(nn*(nn-1))
+                      if expected>0:clust[i]=float(np.log((observed+.5)/(expected+.5)))
+                  z[f'conc{quant}']=conc
+                  z[f'cluster{quant}']=clust
+              # Independently quantify MIMS-only concentration on valid MIMS minutes.
+              for quant in [10]:
+                  val=np.full(len(a),np.nan)
+                  for i in range(len(a)):
+                      mm=mv[i,base[i]]
+                      if len(mm)<600 or mm.sum()<=0:continue
+                      k=max(1,int(np.ceil(len(mm)*quant/100)))
+                      val[i]=float(np.partition(mm,len(mm)-k)[len(mm)-k:].sum()/mm.sum())
+                  z[f'mims_only_conc{quant}']=val
+              assert np.allclose(z.conc10,z.mims_top10_share,equal_nan=True,atol=1e-8) or np.allclose(z.loc[n>=600,'conc10'],z.loc[n>=600,'mims_top10_share'],equal_nan=True,atol=1e-8)
+              # MX analogues on minute-level MIMS, not ENMO acceleration metrics in mg.
+              # MIMS intensity distribution slope uses 1-unit bins, not the canonical 25mg IG.
+              mx={k:np.full(len(a),np.nan) for k in [15,30,60,120,240]}
+              grad=np.full(len(a),np.nan)
+              morning=np.full(len(a),np.nan);afternoon=np.full(len(a),np.nan)
+              for i in range(len(a)):
+                  g=good[i];mm=mv[i,g]
+                  if len(mm)<600:continue
+                  rank=np.sort(mm)[::-1]
+                  for k in mx:mx[k][i]=rank[k-1]
+                  # Fixed-width bins of positive MIMS; use occupied bins only.
+                  h=np.floor(mm[mm>0]).astype(int)
+                  if len(h):
+                      ids,counts=np.unique(h,return_counts=True)
+                      if len(ids)>=5:
+                          grad[i]=np.polyfit(np.log(ids+.5),np.log(counts),1)[0]
+                  for start,end,target in [(480,720,morning),(840,1080,afternoon)]:
+                      gg=g[start:end]
+                      if gg.sum()>=180:target[i]=np.sum(consensus[i,start:end][gg])*240/gg.sum()
+              for k,v in mx.items():z[f'mx{k}']=v
+              z['mims_gradient_proxy']=grad
+              z['morning_steps']=morning;z['afternoon_steps']=afternoon
+              # Alternative thresholds with identical awake minutes and common MIMS denominator.
+              for th in [40,60,80,100]:
+                  for alg,mat in [('consensus',consensus)]+list(mats.items()):
+                      for label,mask in [('lo',(mat>0)&(mat<th)),('hi',mat>=th)]:
+                          z[f'{alg}_{th}_{label}']=np.where(good&mask,mv,0).sum(1)/safe_n
+              # Threshold-free distribution among detected positive-step minutes.
+              # Compute daily additive components, then ratio of equal-day mean components.
+              for alg,mat in [('consensus',consensus)]+list(mats.items()):
+                  pos=good&(mat>0)
+                  logged=np.log1p(np.where(pos,mat,0))
+                  z[f'{alg}_pos_mims']=np.where(pos,mv,0).sum(1)/safe_n
+                  z[f'{alg}_pos_n']=pos.sum(1)/safe_n
+                  z[f'{alg}_logcad_mims_num']=np.where(pos,mv*logged,0).sum(1)/safe_n
+                  z[f'{alg}_logcad_time_num']=logged.sum(1)/safe_n
+              # Conventional comparators: exact same valid minutes, algorithm, day weights.
+              for alg,mat in [('consensus',consensus)]+list(mats.items()):
+                  pos=good&(mat>0)
+                  for th in [40,60,80,100]:
+                      high=good&(mat>=th)
+                      z[f'{alg}_time_{th}']=high.sum(1)/safe_n
+                      z[f'{alg}_step_{th}']=np.where(high,mat,0).sum(1)
+                  z[f'{alg}_zero_time']=(good&(mat==0)).sum(1)/safe_n
+                  z[f'{alg}_active_steps']=np.where(pos,mat,0).sum(1)/safe_n
+                  ranks=np.sort(np.where(good,mat,-1),axis=1)[:,::-1]
+                  for k in [1,30,60]:
+                      z[f'{alg}_rankpeak{k}']=np.where(n>=k,ranks[:,:k].mean(1),np.nan)
+              rows.append(z[(n>=600)&a.PAXDAYM.between(2,8)])
+          day=pd.concat(rows,ignore_index=True)
+          valid_counts=day.groupby('SEQN').size()
+          day=day[day.SEQN.isin(valid_counts[valid_counts>=3].index)].copy()
+          person=day.drop(columns=['PAXDAYM','PAXDAYWM']).groupby('SEQN').mean().reset_index()
+          person['valid_days']=day.groupby('SEQN').size().reindex(person.SEQN).to_numpy()
+          for metric in ['steps_consensus','mims','ac_mean']:
+              gg=day.groupby('SEQN')[metric]
+              person[metric+'_day_cv']=(gg.std()/gg.mean().replace(0,np.nan)).reindex(person.SEQN).to_numpy()
+          wd=day[~day.PAXDAYWM.isin([1,7])].groupby('SEQN')[['steps_consensus','mims','ac_mean']].mean().add_suffix('_weekday')
+          we=day[day.PAXDAYWM.isin([1,7])].groupby('SEQN')[['steps_consensus','mims','ac_mean']].mean().add_suffix('_weekend')
+          person=person.set_index('SEQN').join(wd).join(we).reset_index()
+          for metric in ['steps_consensus','mims','ac_mean']:
+              person[metric+'_weekend_delta_pct']=100*(person[metric+'_weekend']-person[metric+'_weekday'])/person[metric+'_weekday'].replace(0,np.nan)
+          # Step-adjusted MIMS residual: daily log MIMS conditional on consensus steps, wear time and day of week.
+          import statsmodels.api as sm
+          from patsy import dmatrix
+          day['log_steps_cons']=np.log1p(day.steps_consensus)
+          X=dmatrix('bs(log_steps_cons,df=4)+wake+C(PAXDAYWM)',day,return_type='dataframe')
+          fit=sm.OLS(np.log1p(day.mims),X).fit()
+          day['mims_step_residual']=fit.resid
+          residual=day.groupby('SEQN').mims_step_residual.mean().rename('mims_step_residual')
+          person=person.merge(residual,on='SEQN',how='left',validate='one_to_one')
+          import requests, io
+          from concurrent.futures import ThreadPoolExecutor
+          import statsmodels.formula.api as smf
+          from statsmodels.stats.multitest import multipletests
+          from scipy.stats import spearmanr
+          from requests.adapters import HTTPAdapter
+          from urllib3.util.retry import Retry
+          lean=['DXDRALE','DXDLALE','DXDRLLE','DXDLLLE']
+          spec={'DEMO':['RIDAGEYR','RIAGENDR','RIDRETH3','SDMVPSU','SDMVSTRA','WTMEC2YR','INDFMPIR'],
+                'MGX':['MGDCGSZ']+[f'MGXH{h}T{t}{e}' for h in [1,2] for t in [1,2,3] for e in ['', 'E']],'BMX':['BMXBMI','BMXHT','BMXWAIST'],'DXX':lean+['DXDTOFAT','DXDTOPF','DXDTRPF','DXXTRFAT'],
+                'BPX':['BPXPLS','BPXSY1','BPXSY2','BPXSY3','BPXDI1','BPXDI2','BPXDI3'],'GLU':['LBXGLU','LBXIN','WTSAF2YR'],'INS':['LBXIN'],
+                'GHB':['LBXGH'],'HDL':['LBDHDD'],'TCHOL':['LBXTC'],'TRIGLY':['LBXTR','LBDLDL','WTSAF2YR'],'BIOPRO':["LBXSCR","LBXSBU","LBXSUA","LBXSAL","LBXSATSI","LBXSASSI","LBXSGTSI","LBXSAPSI","LBXSTB","LBXSTP","LBXSCA","LBXSPH","LBXSNASI","LBXSKSI","LBXSCLSI","LBXSOSSI"],'CBC':["LBXWBCSI","LBXHGB","LBXHCT","LBXRBCSI","LBXPLTSI","LBXMCVSI","LBXRDW","LBXNEPCT","LBXLYPCT","LBXMOPCT","LBXEOPCT","LBXBAPCT"],'ALB_CR':['URDACT'],'SMQ':['SMQ020','SMQ040'],'BPQ':['BPQ060','BPQ090D','BPQ100D','BPQ020','BPQ040A','BPQ050A'],'DIQ':['DIQ010','DIQ050','DIQ070'],'ALQ':['ALQ101','ALQ110','ALQ120Q','ALQ120U','ALQ130'],'DR1TOT':['WTDRD1','DR1DRSTZ','DR1TKCAL','DR1TSFAT','DR1TFIBE','DR1TALCO'],'PAQ':['PAQ605','PAQ620','PAQ635','PAQ650','PAQ665']}
+          def load(task):
+              year,suffix,stem,cols=task
+              sess=requests.Session()
+              sess.mount('https://',HTTPAdapter(max_retries=Retry(total=3,backoff_factor=1,status_forcelist=[429,500,502,503,504])))
+              u=f'https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/{year}/DataFiles/{stem}_{suffix}.xpt'
+              rr=sess.get(u,timeout=90);rr.raise_for_status()
+              df=pd.read_sas(io.BytesIO(rr.content),format='xport',encoding='utf-8')
+              assert df.SEQN.is_unique
+              present=[c for c in cols if c in df]
+              print('CDC_READ',year,stem,len(df),'missing',sorted(set(cols)-set(present)),flush=True)
+              return year,stem,df[['SEQN']+present]
+          tasks=[(year,suffix,stem,cols) for year,suffix in [(2011,'G'),(2013,'H')] for stem,cols in spec.items() if not(stem=='INS' and year==2011)]
+          with ThreadPoolExecutor(max_workers=4) as pool:sources=list(pool.map(load,tasks))
+          joined=[]
+          for year in [2011,2013]:
+              z=next(d for y,k,d in sources if y==year and k=='DEMO')
+              for y,k,d in sources:
+                  if y!=year or k=='DEMO':continue
+                  overlap=[c for c in d if c!='SEQN' and c in z]
+                  z=z.merge(d.drop(columns=overlap),on='SEQN',how='left',validate='one_to_one')
+              z['cycle']=year
+              joined.append(z)
+          bio=pd.concat(joined,ignore_index=True)
+          p=person.merge(bio,on='SEQN',how='left',validate='one_to_one')
+          assert p.cycle.notna().all()
+          p['ALMI']=p[lean].sum(axis=1,min_count=4)/1000/(p.BMXHT/100)**2
+          grip=[f'MGXH{h}T{t}' for h in [1,2] for t in [1,2,3]]
+          assert set(grip+[g+'E' for g in grip]).issubset(p.columns)
+          p['grip_max']=p[grip].where(p[grip]>0).max(axis=1)
+          strict=pd.concat([p[g].where((p[g]>0)&p[g+'E'].eq(1)) for g in grip],axis=1)
+          p['grip_max_effort']=strict.max(axis=1)
+          p['ALM']=p[lean].sum(axis=1,min_count=4)/1000
+          p['ALM_BMI']=p.ALM/p.BMXBMI.where(p.BMXBMI>0)
+          # FNIH component thresholds. The combined phenotype is exploratory below age 60.
+          def binary(x,cut):
+              return pd.Series(np.where(x.notna(),(x<cut).astype(float),np.nan),index=x.index)
+          p['weak_fnih']=binary(p.grip_max,np.where(p.RIAGENDR==1,26,16))
+          p['weak_effort']=binary(p.grip_max_effort,np.where(p.RIAGENDR==1,26,16))
+          p['low_mass_fnih']=binary(p.ALM_BMI,np.where(p.RIAGENDR==1,.789,.512))
+          p['weak_ewgsop']=binary(p.grip_max,np.where(p.RIAGENDR==1,27,16))
+          p['low_mass_ewgsop']=binary(p.ALMI,np.where(p.RIAGENDR==1,7.0,5.5))
+          p['combined_fnih']=p.weak_fnih*p.low_mass_fnih
+          p['combined_ewgsop']=p.weak_ewgsop*p.low_mass_ewgsop
+          p['grip_ALM']=p.grip_max/p.ALM.where(p.ALM>0)
+          p['logHOMA']=np.log((p.LBXGLU*p.LBXIN/405).where((p.LBXGLU>0)&(p.LBXIN>0)))
+          p['TyG']=np.log((p.LBXGLU*p.LBXTR/2).where((p.LBXGLU>0)&(p.LBXTR>0)))
+          p['smoking']=np.select([p.SMQ020==2,(p.SMQ020==1)&(p.SMQ040==3),(p.SMQ020==1)&p.SMQ040.isin([1,2])],['never','former','current'],default='unknown')
+          from patsy import dmatrices
+          from scipy.stats import t as student_t
+          assert set(['BPQ060','BPQ090D','BPQ100D','ALQ101','ALQ110','ALQ120Q','ALQ120U','ALQ130','WTDRD1','DR1DRSTZ','DR1TKCAL','DR1TSFAT','DR1TFIBE']).issubset(p)
+          p['med']=np.select([p.BPQ100D==1,(p.BPQ100D==2)|((p.BPQ090D==2)&p.BPQ100D.isna())|((p.BPQ060==2)&p.BPQ090D.isna()&p.BPQ100D.isna())],['yes','no'],default='unknown')
+          freq=p.ALQ120Q.where(p.ALQ120Q.between(0,366))*p.ALQ120U.map({1:52,2:12,3:1})
+          p['alcohol']=freq*p.ALQ130.where(p.ALQ130.between(1,95))/52
+          p.loc[(p.ALQ120Q==0)|((p.ALQ101==2)&(p.ALQ110==2)),'alcohol']=0
+          p['alcohol_log']=np.log1p(p.alcohol)
+          p['satfat_pct']=900*p.DR1TSFAT/p.DR1TKCAL
+          p['fiber_density']=1000*p.DR1TFIBE/p.DR1TKCAL
+          p['log_energy']=np.log(p.DR1TKCAL.where(p.DR1TKCAL>0))
+          p=p[p.RIDAGEYR>=20].copy()
+          out={'adult_people':len(p),'coverage':{c:int(p[c].notna().sum()) for c in ['LBDHDD','alcohol','WTDRD1','satfat_pct','fiber_density']},'medication_counts':p.med.value_counts().to_dict(),'models':[]}
+          # Design-based WLS Taylor linearization, preserving full survey stratum/PSU frame for domain estimates.
+          def survey_fit(d,formula,weight,frame,term):
+              yy,xx=dmatrices(formula,d,return_type='dataframe',NA_action='raise')
+              y=yy.to_numpy().ravel();X=xx.to_numpy()
+              w=d[weight].to_numpy(dtype=float);w=w/w.mean()
+              # Scale columns before checking rank; normal equations amplify conditioning.
+              # Keep the exposure only if identifiable conditional on every nuisance column.
+              from scipy.linalg import qr
+              names=list(xx.columns)
+              j0=names.index(term)
+              scale=np.sqrt(np.sum(w[:,None]*X**2,axis=0))
+              scale=np.where(scale>0,scale,1.)
+              Xs=X/scale
+              Xw=Xs*np.sqrt(w[:,None])
+              nuisance=[k for k in range(len(names)) if k!=j0]
+              _,R,piv=qr(Xw[:,nuisance],mode='economic',pivoting=True)
+              diag=np.abs(np.diag(R))
+              tol=max(Xw.shape)*np.finfo(float).eps*max(diag.max(),1.)
+              keep=[nuisance[k] for k in piv[:int((diag>tol).sum())]]
+              coef_n=np.linalg.lstsq(Xw[:,keep],Xw[:,j0],rcond=None)[0]
+              if np.linalg.norm(Xw[:,j0]-Xw[:,keep]@coef_n)<1e-8:
+                  raise ValueError('Nonidentifiable exposure: '+term)
+              keep=sorted(keep+[j0])
+              dropped=[names[k] for k in range(len(names)) if k not in keep]
+              xx=xx.iloc[:,keep]
+              X=Xs[:,keep]
+              A=X.T@(w[:,None]*X)
+              bread=np.linalg.inv(A);coef=bread@(X.T@(w*y))
+              resid=y-X@coef
+              score=X*(w*resid)[:,None]
+              scores=pd.DataFrame(score,columns=xx.columns)
+              scores['stratum']=d.SDMVSTRA.to_numpy();scores['psu']=d.SDMVPSU.to_numpy()
+              cluster=scores.groupby(['stratum','psu']).sum().reindex(frame,fill_value=0)
+              meat=np.zeros_like(A);df=0
+              for _,g in cluster.groupby(level=0):
+                  a=g.to_numpy();m=len(a)
+                  assert m>=2,'singleton design stratum'
+                  a=a-a.mean(axis=0);meat+=m/(m-1)*(a.T@a);df+=m-1
+              cov=bread@meat@bread
+              j=xx.columns.get_loc(term);se=np.sqrt(max(0,cov[j,j]))/scale[j0];b=coef[j]/scale[j0]
+              crit=student_t.ppf(.975,df)
+              pval=2*student_t.sf(abs(b/se),df)
+              return {'n':len(d),'design_df':df,'beta':float(b),'se':float(se),'lo':float(b-crit*se),'hi':float(b+crit*se),'p':float(pval),'dropped_nuisance':dropped}
+          # Distinguish below-screen lifetime alcohol use from confirmed zero past-year intake.
+          p['alcohol_group']=np.select([(p.ALQ101==2)&(p.ALQ110==2),p.ALQ120Q==0,p.alcohol.gt(0)],['under12_lifetime','no_past_year','current'],default='unknown')
+          p['alcohol_adjust']=p.alcohol_log.fillna(0)
+          domains=['PAQ605','PAQ620','PAQ635','PAQ650','PAQ665']
+          for col in domains:p[col+'_cat']=p[col].map({1:'yes',2:'no'})
+          full=bio[(bio.WTMEC2YR>0)&bio.RIDAGEYR.ge(20)].copy()
+          for z in [p,full]:
+              z['SDMVSTRA']=z.cycle.astype(int)*10000+z.SDMVSTRA
+              z['agegroup']=pd.cut(z.RIDAGEYR,[19,39,59,80],labels=['20-39','40-59','60+'])
+              z['WTMEC4']=z.WTMEC2YR/2
+              z['WTDR4']=z.WTDRD1/2
+          frame=pd.MultiIndex.from_frame(full[['SDMVSTRA','SDMVPSU']].dropna().drop_duplicates().rename(columns={'SDMVSTRA':'stratum','SDMVPSU':'psu'})).sort_values()
+          # Coarse poststratification to examined or reliable dietary adult respondents, not proof of no selection bias.
+          def calibrate(d,weight):
+              target=full[full[weight].gt(0)].copy()
+              if weight=='WTDR4':target=target[target.DR1DRSTZ==1]
+              k=['cycle','RIAGENDR','agegroup']
+              a=target.groupby(k,observed=True)[weight].sum()
+              b=d.groupby(k,observed=True)[weight].sum()
+              count=d.groupby(k,observed=True).size()
+              assert len(a)==len(b) and count.min()>=30
+              factor=(a/b).rename('cal_factor').reset_index()
+              q=d.merge(factor,on=k,how='left',validate='many_to_one')
+              assert q.cal_factor.notna().all()
+              q['cal_w']=q[weight]*q.cal_factor
+              return q,{'min_factor':float(q.cal_factor.min()),'max_factor':float(q.cal_factor.max()),'effective_n':float(q.cal_w.sum()**2/(q.cal_w**2).sum())}
+          # Outcomes in natural units except strictly positive skewed fasting biomarkers.
+          for z in [p,full]:
+              z['WTFAST4']=z.WTSAF2YR/2
+          p['nonHDL']=p.LBXTC-p.LBDHDD
+          p['logTG']=np.log(p.LBXTR.where(p.LBXTR>0))
+          p['logIns']=np.log(p.LBXIN.where(p.LBXIN>0))
+          p['logGlu']=np.log(p.LBXGLU.where(p.LBXGLU>0))
+          # Mean available paired valid readings, including zero DBP if recorded with valid SBP.
+          sys=[];dia=[]
+          for i in [1,2,3]:
+              a=p[f'BPXSY{i}'];b=p[f'BPXDI{i}']
+              ok=a.gt(0)&b.ge(0)&a.gt(b)
+              sys.append(a.where(ok));dia.append(b.where(ok))
+          p['SBP']=pd.concat(sys,axis=1).mean(axis=1)
+          p['DBP']=pd.concat(dia,axis=1).mean(axis=1)
+          p['bpmed']=np.select([p.BPQ050A==1,(p.BPQ050A==2)|((p.BPQ040A==2)&p.BPQ050A.isna())|((p.BPQ020==2)&p.BPQ040A.isna())],['yes','no'],default='unknown')
+          p['dmmed']=np.select([(p.DIQ050==1)|(p.DIQ070==1),p.DIQ010==2,((p.DIQ050==2)&(p.DIQ070==2))],['yes','no','no'],default='unknown')
+          out['models']=[]
+          out['analysis_note']='Exploratory movement-phenotype screen. Five algorithm families (seven algorithm streams, with SSL/RF and Verisense original/revised collapsed within family) form a minute-level median consensus; algorithm dispersion is a measurement-disagreement feature, not a biological gait measure. MIMS/AC features are wrist movement summaries, not activity-type labels or energy expenditure. Survey-weighted Taylor linearization used; residual and weekend metrics are exploratory.'
+          outcomes={'LBDHDD':('lipid','WTMEC4',' + C(med)'),'nonHDL':('lipid','WTMEC4',' + C(med)'),'logTG':('lipid','WTFAST4',' + C(med)'),'logHOMA':('glycemic','WTFAST4',' + C(dmmed)'),'TyG':('glycemic','WTFAST4',' + C(dmmed) + C(med)'),'LBXGH':('glycemic','WTMEC4',' + C(dmmed)'),'SBP':('cardiovascular','WTMEC4',' + C(bpmed)'),'DBP':('cardiovascular','WTMEC4',' + C(bpmed)'),'BPXPLS':('cardiovascular','WTMEC4',' + C(bpmed)'),'MGDCGSZ':('muscle','WTMEC4',''),'ALMI':('muscle','WTMEC4',''),'BMXWAIST':('composition','WTMEC4','')}
+          domain_cols=[c+'_cat' for c in domains]
+          domain_formula=''.join(' + C('+c+')' for c in domain_cols)
+          extra=' + C(alcohol_group) + alcohol_adjust'+domain_formula
+          p['logsteps_consensus']=np.log1p(p.steps_consensus)
+          features=['step_alg_cv','step_minute_disagreement','step_detection_agreement','cadence_p90','cadence_cv','peak30_cadence','bout10_step_share','mims_zero_mean','mims_zero_share','mims_top10_share','mims_cv','ac_zero_share','ac_mims_corr','steps_consensus_day_cv','mims_day_cv','steps_consensus_weekend_delta_pct','mims_weekend_delta_pct','mims_step_residual']
+          for feature in features:
+              ref=p.loc[p.cycle==2011,feature].dropna()
+              if len(ref)<100 or ref.std()==0:continue
+              p[feature+'_z']=(p[feature]-ref.mean())/ref.std()
+          p=p.replace([np.inf,-np.inf],np.nan)
+          # Primary replication: ILR2 ratio of MIMS in low versus high cadence minutes.
+          # Same absolute floor as previous analysis, plus two alternatives and zero-exclusion.
+          p['logmims']=np.log(p.mims.where(p.mims>0))
+          p['WHtR']=p.BMXWAIST/p.BMXHT
+          features=[]
+          for alg in ['consensus','actilife','adept','oak','stepcount','verisense']:
+              for th in ([40,60,80,100] if alg=='consensus' else [60]):
+                  lo=p[f'{alg}_{th}_lo'];hi=p[f'{alg}_{th}_hi']
+                  for floor in ([.001,.01,.05] if alg=='consensus' and th==60 else [.01]):
+                      name=f'ratio_{alg}_{th}_{str(floor).replace(".","p")}'
+                      p[name]=np.sqrt(.5)*np.log(lo.clip(lower=floor)/hi.clip(lower=floor))
+                      features.append(name)
+                  if alg=='consensus' and th==60:
+                      name='ratio_positive_only'
+                      p[name]=np.sqrt(.5)*np.log(lo.where(lo>0)/hi.where(hi>0));features.append(name)
+          parts=p[[f'consensus_part_{k}' for k in ['zero','low','high']]].to_numpy()
+          a,b,c=np.maximum(parts.T,.01)
+          p['ilr1']=np.sqrt(2/3)*np.log(a/np.sqrt(b*c))
+          # Time-based comparison: not available by threshold in previous outputs;
+          # explicit distinction between signal distribution and minutes spent.
+          base_features=['conc10','cluster10','ilr1','mims_gradient_proxy','mx30','mx120']
+          for col in features+base_features:
+              ref=p.loc[p.cycle==2011,col].dropna()
+              assert len(ref)>100 and ref.std()>0,col
+              p[col+'_z']=(p[col]-ref.mean())/ref.std()
+          # Continuous metrics avoid the arbitrary high cadence boundary and pseudocounts.
+          # Zero-step signal is modeled separately; do not interpret it as a specific activity.
+          continuous=[]
+          for alg in ['consensus','actilife','adept','oak','stepcount','verisense']:
+              for name,value in [
+                  (f'logcad_mims_{alg}',p[f'{alg}_logcad_mims_num']/p[f'{alg}_pos_mims'].where(p[f'{alg}_pos_mims']>0)),
+                  (f'logcad_time_{alg}',p[f'{alg}_logcad_time_num']/p[f'{alg}_pos_n'].where(p[f'{alg}_pos_n']>0)),
+                  (f'zero_share_{alg}',1-p[f'{alg}_pos_mims']/p.mims.where(p.mims>0))]:
+                  p[name]=value
+                  ref=p.loc[p.cycle==2011,name].dropna()
+                  assert len(ref)>100 and ref.std()>0,name
+                  p[name+'_z']=(value-ref.mean())/ref.std()
+                  continuous.append(name+'_z')
+          absence_features=[]
+          for alg in ['consensus','actilife','adept','oak','stepcount','verisense']:
+              for th in ([40,60,80,100] if alg=='consensus' else [60]):
+                  name=f'absent_{alg}_{th}'
+                  p[name]=(p[f'{alg}_{th}_hi']==0).astype(int)
+                  absence_features.append(name)
+          p['no_high60']=(p.consensus_60_hi==0).astype(int)
+          p['no_low60']=(p.consensus_60_lo==0).astype(int)
+          # Exact ratio when both components positive; encode zero groups separately.
+          p['ratio_zero_separated_z']=p.ratio_positive_only_z.fillna(0)
+          main=[x+'_z' for x in features]+continuous+absence_features+['no_high60','no_low60','ratio_zero_separated_z']
+          bench=[x+'_z' for x in base_features]
+          # Official medical-condition questionnaires; preserve unknowns as separate category.
+          histories=[]
+          for yr,letter in [(2011,'G'),(2013,'H')]:
+              u=f'https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/{yr}/DataFiles/MCQ_{letter}.xpt'
+              res=requests.get(u,timeout=120);res.raise_for_status()
+              q=pd.read_sas(io.BytesIO(res.content),format='xport')
+              q.columns=q.columns.str.upper()
+              cv=['MCQ160B','MCQ160C','MCQ160D','MCQ160E','MCQ160F']
+              assert set(cv+['MCQ220','SEQN']).issubset(q.columns)
+              q['cvd']=np.select([(q[cv]==1).any(axis=1),(q[cv]==2).all(axis=1)],['yes','no'],default='unknown')
+              q['cancer']=q.MCQ220.map({1:'yes',2:'no'}).fillna('unknown')
+              q['cycle']=yr;histories.append(q[['SEQN','cycle','cvd','cancer']])
+          p=p.merge(pd.concat(histories),on=['SEQN','cycle'],how='left',validate='one_to_one')
+          p['diabetes']=p.DIQ010.map({1:'yes',2:'no',3:'borderline'}).fillna('unknown')
+          # PFQ screening and skip patterns are identical in the two cycles.
+          limitations=[]
+          for yr,letter in [(2011,'G'),(2013,'H')]:
+              u=f'https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/{yr}/DataFiles/PFQ_{letter}.xpt'
+              rr=requests.get(u,timeout=120);rr.raise_for_status()
+              q=pd.read_sas(io.BytesIO(rr.content),format='xport')
+              q.columns=q.columns.str.upper()
+              screen=['PFQ049','PFQ051','PFQ054','PFQ057','PFQ059']
+              assert set(screen+['PFQ061B','PFQ061C','SEQN']).issubset(q.columns)
+              q['any_limit']=np.select([(q[screen]==1).any(axis=1),(q[screen]==2).all(axis=1)],[1.,0.],default=np.nan)
+              q['walk_aid']=q.PFQ054.map({1:1.,2:0.})
+              # Do not recode skipped detailed items as no difficulty; aid users explicitly classified limited.
+              q['mobility_limit']=np.select([q.PFQ054.eq(1)|q.PFQ061B.isin([2,3,4])|q.PFQ061C.isin([2,3,4]),q.PFQ054.eq(2)&q.PFQ061B.eq(1)&q.PFQ061C.eq(1)],[1.,0.],default=np.nan)
+              q['cycle']=yr
+              limitations.append(q[['SEQN','cycle','any_limit','walk_aid','mobility_limit']])
+          p=p.merge(pd.concat(limitations),on=['SEQN','cycle'],how='left',validate='one_to_one')
+          print('PFQ_AUDIT',p.groupby('cycle')[['any_limit','walk_aid','mobility_limit']].agg(['count','mean']).to_json(),flush=True)
+          lm=[]
+          for yr in [2011,2013]:
+              u=f'https://ftp.cdc.gov/pub/Health_Statistics/NCHS/datalinkage/linked_mortality/NHANES_{yr}_{yr+1}_MORT_2019_PUBLIC.dat'
+              resp=requests.get(u,timeout=90);resp.raise_for_status()
+              q=pd.read_fwf(io.StringIO(resp.text),colspecs=[(0,6),(14,15),(15,16),(16,19),(45,48)],names=['SEQN','eligible','died','cause','months'],na_values=['.'])
+              assert len(q)==len(bio[bio.cycle==yr]) and q.SEQN.is_unique
+              q['cycle']=yr;lm.append(q)
+          p=p.merge(pd.concat(lm,ignore_index=True),on=['SEQN','cycle'],how='left',validate='one_to_one')
+          assert p.eligible.notna().all()
+          p=p.replace([np.inf,-np.inf],np.nan)
+          keep=['SEQN','cycle','RIDAGEYR','RIAGENDR','RIDRETH3','BMXBMI','BMXWAIST','INDFMPIR','smoking','wake','logsteps_consensus','logmims','eligible','died','months','cause','valid_days','cvd','cancer','diabetes','bpmed','dmmed','alcohol_group','alcohol_adjust','BPXPLS','SBP','DBP','MGDCGSZ','ALMI','BMXHT','any_limit','walk_aid','mobility_limit','peak30_cadence','cadence_p90','grip_max','grip_max_effort','ALM','ALM_BMI','weak_fnih','weak_effort','low_mass_fnih','weak_ewgsop','low_mass_ewgsop','combined_fnih','combined_ewgsop','grip_ALM']+domain_cols+main+bench
+          p['high_share60']=p.consensus_part_high/p.mims.where(p.mims>0)
+          assert p.high_share60.dropna().between(-1e-8,1+1e-8).all()
+          valid_share=p.high_share60.notna()
+          assert ((p.loc[valid_share,'high_share60'].eq(0))==p.loc[valid_share,'no_high60'].eq(1)).all()
+          p['logUACR']=np.log(p.URDACT.where(p.URDACT>0))
+          p['logALT']=np.log(p.LBXSATSI.where(p.LBXSATSI>0))
+          p['logAST']=np.log(p.LBXSASSI.where(p.LBXSASSI>0))
+          p['logGGT']=np.log(p.LBXSGTSI.where(p.LBXSGTSI>0))
+          p['logWBC']=np.log(p.LBXWBCSI.where(p.LBXWBCSI>0))
+          p['logNLR']=np.log((p.LBXNEPCT/p.LBXLYPCT).where((p.LBXNEPCT>0)&(p.LBXLYPCT>0)))
+          p['pulse_pressure']=p.SBP-p.DBP
+          p['WHtR']=p.BMXWAIST/p.BMXHT
+          additional=['high_share60','med','LBXGH','LBXTC','LBDHDD','nonHDL','LBDLDL','logTG','logGlu','logIns','logHOMA','TyG','DXDTOFAT','DXDTOPF','DXDTRPF','DXXTRFAT','logUACR','logALT','logAST','logGGT','logWBC','logNLR','pulse_pressure','WHtR']+["LBXSCR","LBXSBU","LBXSUA","LBXSAL","LBXSATSI","LBXSASSI","LBXSGTSI","LBXSAPSI","LBXSTB","LBXSTP","LBXSCA","LBXSPH","LBXSNASI","LBXSKSI","LBXSCLSI","LBXSOSSI"]+["LBXWBCSI","LBXHGB","LBXHCT","LBXRBCSI","LBXPLTSI","LBXMCVSI","LBXRDW","LBXNEPCT","LBXLYPCT","LBXMOPCT","LBXEOPCT","LBXBAPCT"]
+          missing_additional=[c for c in additional if c not in p.columns]
+          print('UNAVAILABLE_ADDITIONAL_COLUMNS',missing_additional,flush=True)
+          for c in missing_additional:p[c]=np.nan
+          for alg in ['actilife','adept','oak','stepcount','verisense']:
+              p['share_'+alg]=p[f'{alg}_part_high']/p.mims.where(p.mims>0)
+              additional.append('share_'+alg)
+          for th in [40,80,100]:
+              p['share_consensus_'+str(th)]=p[f'consensus_{th}_hi']/p.mims.where(p.mims>0)
+              additional.append('share_consensus_'+str(th))
+          for alg in ['consensus','actilife','adept','oak','stepcount','verisense']:
+              for th in [40,60,80,100]:
+                  t=p[f'{alg}_time_{th}']
+                  st=p[f'{alg}_step_{th}']/p[f'{alg}_total_steps'].where(p[f'{alg}_total_steps']>0)
+                  for k,v in [('time',t),('steps',st)]:
+                      name=f'{alg}_{k}share{th}'
+                      p[name]=v.fillna(0) if k=='steps' else v
+                      additional.append(name)
+              for k,v in [('zero_time',p[f'{alg}_zero_time']),('active_mean',p[f'{alg}_active_steps']/p[f'{alg}_pos_n'].where(p[f'{alg}_pos_n']>0)),('logcad_time',p[f'{alg}_logcad_time_num']/p[f'{alg}_pos_n'].where(p[f'{alg}_pos_n']>0)),('logcad_signal',p[f'{alg}_logcad_mims_num']/p[f'{alg}_pos_mims'].where(p[f'{alg}_pos_mims']>0)),('zero_signal',p[f'{alg}_part_zero']/p.mims.where(p.mims>0)),('high_signal',p[f'{alg}_part_high']/p.mims.where(p.mims>0)),('log_total_steps',np.log1p(p[f'{alg}_total_steps']))]:
+                  name=f'{alg}_comparison_{k}'
+                  p[name]=v.fillna(0) if k in ['active_mean','logcad_time','logcad_signal'] else v
+                  additional.append(name)
+              for k in [1,30,60]:additional.append(f'{alg}_rankpeak{k}')
+          keep=list(dict.fromkeys(keep+additional))
+          # Complete design frame, including nonmonitored participants; fasting design is subset separately.
+          ff=full[['SEQN','cycle','SDMVSTRA','SDMVPSU','WTMEC4','WTFAST4']].merge(p[keep],on=['SEQN','cycle'],how='left',validate='one_to_one')
+          ff.to_csv('data/mortality_analysis.csv',index=False)
+          population=full[['SEQN','cycle','SDMVSTRA','SDMVPSU','WTMEC4','RIDAGEYR','RIAGENDR','RIDRETH3']].merge(pd.concat(limitations)[['SEQN','cycle','walk_aid']],on=['SEQN','cycle'],how='left',validate='one_to_one')
+          population.to_csv('data/screening_population.csv',index=False)
+          print('MORTALITY_AUDIT',json.dumps({'n':len(p),'eligible':int((p.eligible==1).sum()),'events':int(((p.eligible==1)&(p.died==1)).sum()),'ratio_features':main,'zero_high_fraction':float((p.consensus_60_hi==0).mean())}),flush=True)
+          PY
+      - name: Matched comparison against conventional cadence and joint PSU bootstrap
+        shell: bash
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+        run: |
+          python - <<'PY'
+          import numpy as np,pandas as pd
+          from sklearn.compose import ColumnTransformer
+          from sklearn.preprocessing import OneHotEncoder,StandardScaler,SplineTransformer
+          from sklearn.linear_model import LogisticRegression,Ridge
+          from sklearn.pipeline import Pipeline
+          from sklearn.metrics import average_precision_score,roc_auc_score
+          from statsmodels.stats.multitest import multipletests
+          d=pd.read_csv('data/mortality_analysis.csv')
+          frame=d[['cycle','SDMVSTRA','SDMVPSU']].drop_duplicates()
+          d=d[d.RIDAGEYR.ge(60)&d.WTMEC4.gt(0)&d.valid_days.ge(3)&d.smoking.ne('unknown')].copy()
+          # Fixed 48-month mortality status; early nondeath censoring is missing, not survival.
+          d['death48']=np.select([d.eligible.eq(1)&d.died.eq(1)&d.months.between(0,48),d.eligible.eq(1)&d.died.isin([0,1])&d.months.ge(48)],[1.,0.],default=np.nan)
+          print('MORTALITY_HORIZON',d[['eligible','died','months','death48']].describe().to_string(),flush=True)
+          cats=['RIAGENDR','RIDRETH3','smoking','cvd','cancer','diabetes']
+          for c in cats:d[c]=d[c].fillna('unknown').astype(str)
+          clinical=['RIDAGEYR','RIAGENDR','RIDRETH3','BMXBMI','BMXHT','INDFMPIR','smoking','cvd','cancer','diabetes']
+          mims=['logmims','conc10_z','cluster10_z','mims_gradient_proxy_z','mx30_z','mx120_z']
+          algorithms=['consensus','actilife','adept','oak','stepcount','verisense']
+          for a in algorithms:
+              for th in [40,60,80,100]:
+                  for k in ['time','step']:
+                      c=f'{a}_{k}share{th}'
+                      d[c+'_log']=np.log1p(100*d[c])
+              d[a+'_nohigh_time']=(d[a+'_timeshare60']==0).astype(float)
+              d[a+'_nohigh_signal']=(d[a+'_comparison_high_signal']==0).astype(float)
+              for k in ['high_signal','zero_signal','zero_time']:
+                  c=a+'_comparison_'+k
+                  d[c+'_log']=np.log1p(100*d[c])
+              # Diagnostic: log ratio of mean wrist signal in high-cadence versus other minutes.
+              # Numerator and denominator are equal-day averages of normalized daily components.
+              s=d[a+'_comparison_high_signal'];t=d[a+'_timeshare60']
+              d[a+'_coupling_log']=np.log((s/(1-s))/(t/(1-t))).where(s.between(1e-12,1-1e-12)&t.between(1e-12,1-1e-12))
+              z=d[[a+'_nohigh_time',a+'_nohigh_signal']].dropna()
+              print('ZERO_OVERLAP',a,pd.crosstab(z.iloc[:,0],z.iloc[:,1]).to_dict(),flush=True)
+          def cols(a,y):
+              base=[c for c in clinical if not(y in ['BMXBMI','BMXWAIST','WHtR'] and c=='BMXBMI')]+['wake',a+'_comparison_log_total_steps']+mims
+              trad=base+[a+'_rankpeak'+str(k) for k in [1,30,60]]+[a+'_comparison_active_mean',a+'_comparison_logcad_time',a+'_comparison_zero_time_log',a+'_nohigh_time']+[f'{a}_{k}share{th}_log' for k in ['time','step'] for th in [40,60,80,100]]
+              if a=='consensus':trad+=['peak30_cadence','cadence_p90']
+              sig=[a+'_comparison_high_signal_log',a+'_comparison_zero_signal_log',a+'_comparison_logcad_signal']
+              return {'volume':base,'traditional':trad,'signal_only':base+sig,'combined':trad+sig,'combined_zero':trad+sig+[a+'_nohigh_signal']}
+          def fit(tr,cols,y,w,binary):
+              cn=[c for c in cols if c in cats]
+              nn=[c for c in cols if c not in cats and c!='RIDAGEYR']
+              pre=ColumnTransformer([('age',SplineTransformer(n_knots=4,degree=3,include_bias=False),['RIDAGEYR']),('num',StandardScaler(),nn),('cat',OneHotEncoder(handle_unknown='ignore',sparse_output=False),cn)])
+              model=LogisticRegression(C=1,max_iter=1000) if binary else Ridge(alpha=10)
+              mod=Pipeline([('pre',pre),('m',model)])
+              ix=w>0
+              mod.fit(tr.loc[ix,cols],y[ix],m__sample_weight=w[ix]/w[ix].mean())
+              return mod
+          def pred(m,z,c,binary):
+              return m.predict_proba(z[c])[:,1] if binary else m.predict(z[c])
+          def score(y,p,w,binary):
+              mse=np.average((y-p)**2,weights=w)
+              if binary:
+                  if min(w[y==0].sum(),w[y==1].sum())<=0:raise ValueError('zero class weight')
+                  return {'Brier':mse,'AP':average_precision_score(y,p,sample_weight=w),'AUC':roc_auc_score(y,p,sample_weight=w)}
+              var=np.average((y-np.average(y,weights=w))**2,weights=w)
+              return {'MSE':mse,'R2':1-mse/var,'MAE':np.average(abs(y-p),weights=w)}
+          def sampler(z,rng):
+              fr=frame[frame.cycle.eq(z.cycle.iloc[0])]
+              pos={}
+              for i,k in enumerate(zip(z.SDMVSTRA,z.SDMVPSU)):pos.setdefault(k,[]).append(i)
+              m=np.zeros(len(z))
+              for _,g in fr.groupby('SDMVSTRA'):
+                  keys=list(zip(g.SDMVSTRA,g.SDMVPSU));h=len(keys)
+                  assert h>=2
+                  for j in rng.integers(0,h,size=h-1):
+                      ix=pos.get(keys[j],[])
+                      if ix:m[ix]+=h/(h-1)
+              return z.WTMEC4.to_numpy()*m
+          out=[];est=[];audit=[]
+          targets=['walk_aid','any_limit','mobility_limit','grip_max','MGDCGSZ','BMXBMI','BMXWAIST','WHtR','death48']
+          binary_set={'walk_aid','any_limit','mobility_limit','death48'}
+          # Primary family: one loss metric per endpoint, paired bidirectional holdout, 399 joint PSU replicates.
+          # Secondary metrics, algorithm sensitivity, and within-positive exposure are exploratory.
+          def evaluate(y,a,scenario='main',B=0):
+              groups=cols(a,y)
+              needed=sorted(set(sum(groups.values(),[])+[y]))
+              z=d.replace([np.inf,-np.inf],np.nan).dropna(subset=needed)
+              if scenario=='positive':z=z[z[a+'_timeshare60'].gt(0)&z[a+'_comparison_high_signal'].gt(0)]
+              if scenario=='five_days':z=z[z.valid_days.ge(5)]
+              zz={cy:z[z.cycle.eq(cy)].reset_index(drop=True) for cy in [2011,2013]}
+              yy={cy:x[y].to_numpy() for cy,x in zz.items()}
+              ww={cy:x.WTMEC4.to_numpy() for cy,x in zz.items()}
+              binary=y in binary_set
+              audit.append(dict(outcome=y,algorithm=a,scenario=scenario,n2011=len(zz[2011]),n2013=len(zz[2013]),events2011=int(yy[2011].sum()) if binary else None,events2013=int(yy[2013].sum()) if binary else None))
+              def run(w,all_models=False):
+                  res={}
+                  mods=groups if all_models else {k:groups[k] for k in ['traditional','combined']}
+                  for tr,te in [(2011,2013),(2013,2011)]:
+                      for name,cc in mods.items():
+                          m=fit(zz[tr],cc,yy[tr],w[tr],binary)
+                          pp=pred(m,zz[te],cc,binary)
+                          res[(tr,name)]=score(yy[te],pp,w[te],binary)
+                  return res
+              obs=run(ww,True)
+              for (tr,name),ss in obs.items():
+                  for k,v in ss.items():est.append(dict(outcome=y,algorithm=a,scenario=scenario,train=tr,test=2013 if tr==2011 else 2011,model=name,metric=k,value=v))
+              def contrasts(res,added='combined',ref='traditional'):
+                  vals={}
+                  for k in res[(2011,ref)]:
+                      v=[res[(cy,added)][k]-res[(cy,ref)][k] for cy in [2011,2013]]
+                      vals[k]=[v[0],v[1],np.mean(v)]
+                  return vals
+              point=contrasts(obs)
+              boots={k:[] for k in point};failed=0
+              rng=np.random.default_rng(20261206)
+              for b in range(B):
+                  try:
+                      draw={cy:sampler(zz[cy],rng) for cy in zz}
+                      c=contrasts(run(draw))
+                      for k,v in c.items():boots[k].append(v)
+                  except Exception:failed+=1
+              for k,v in point.items():
+                  for j,lab in enumerate(['2011_to_2013','2013_to_2011','mean']):
+                      lo=hi=p=np.nan
+                      arr=np.asarray(boots[k])
+                      if len(arr)>0:
+                          lo,hi=np.quantile(arr[:,j],[.025,.975])
+                          p=(1+np.sum(abs(arr[:,j]-v[j])>=abs(v[j])))/(len(arr)+1)
+                      out.append(dict(outcome=y,algorithm=a,scenario=scenario,contrast='combined_minus_traditional',metric=k,direction=lab,delta=v[j],lo=lo,hi=hi,p=p,n_boot=B-failed,failed=failed))
+              for added,ref in [('signal_only','volume'),('traditional','volume'),('combined_zero','combined')]:
+                  for k,v in contrasts(obs,added,ref).items():
+                      for j,lab in enumerate(['2011_to_2013','2013_to_2011','mean']):
+                          out.append(dict(outcome=y,algorithm=a,scenario=scenario,contrast=added+'_minus_'+ref,metric=k,direction=lab,delta=v[j],lo=np.nan,hi=np.nan,p=np.nan,n_boot=0,failed=0))
+              print('DONE',y,a,scenario,'primary',point['Brier' if binary else 'MSE'],'bootstrap_fail',failed,flush=True)
+              pd.DataFrame(out).to_csv('results/incremental_contrasts.csv',index=False)
+              pd.DataFrame(est).to_csv('results/model_performance.csv',index=False)
+              pd.DataFrame(audit).to_csv('results/sample_audit.csv',index=False)
+          for y in targets:evaluate(y,'consensus','main',399)
+          res=pd.DataFrame(out);res['q']=np.nan
+          ix=(res.algorithm.eq('consensus')&res.scenario.eq('main')&res.contrast.eq('combined_minus_traditional')&res.direction.eq('mean')&res.metric.isin(['MSE','Brier']))
+          valid=ix&res.p.notna()
+          res.loc[valid,'q']=multipletests(np.r_[res.loc[valid,'p'].values,np.ones(len(targets)-valid.sum())],method='fdr_bh')[1][:valid.sum()]
+          res.to_csv('results/primary_adjusted.csv',index=False)
+          print('PRIMARY_STRICT_INCREMENT',res.loc[ix].to_string(index=False),flush=True)
+          for y in targets:
+              evaluate(y,'consensus','positive')
+              evaluate(y,'consensus','five_days')
+              for a in algorithms[1:]:evaluate(y,a)
+          res2=pd.DataFrame(out).merge(res[['outcome','algorithm','scenario','contrast','metric','direction','q']],on=['outcome','algorithm','scenario','contrast','metric','direction'],how='left')
+          res2.to_csv('results/incremental_contrasts.csv',index=False)
+          print('ALL_MEAN_CONTRASTS',res2[(res2.direction=='mean')&(res2.contrast=='combined_minus_traditional')&res2.metric.isin(['MSE','Brier','AP','R2'])].to_string(index=False),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nhanes-signal-vs-traditional-cadence
+          path: results/
