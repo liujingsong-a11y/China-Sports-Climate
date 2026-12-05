@@ -1,0 +1,85 @@
+name: Coordinate-aligned cartography and multiscale GPS support
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/cartographic-gps-atlas.yml'
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: cartographic-gps-atlas
+  cancel-in-progress: false
+jobs:
+  existing-grid:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: weather-hotspots-aggregate
+          run-id: 47389379547
+          github-token: ${{ github.token }}
+          path: old_aggregate
+      - run: pip install numpy pandas matplotlib geopandas shapely contextily
+      - run: python analysis/cartographic_weather_atlas.py old_aggregate/weather_hotspots cartographic_existing 2000
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cartographic-existing-grid
+          path: cartographic_existing/
+          if-no-files-found: warn
+  multiscale:
+    runs-on: ubuntu-latest
+    timeout-minutes: 190
+    env:
+      SPORTS_MATCH_YEARS: '2016:2024'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas requests xarray netCDF4 scipy statsmodels patsy linearmodels pyhdfe matplotlib pyproj geopandas shapely contextily
+      - run: python -m py_compile analysis/weather_hotspots_multiscale.py analysis/cartographic_weather_atlas.py
+      - name: Re-extract observed GPS cells for two cities
+        run: timeout --kill-after=30s 50m python analysis/weather_hotspots_multiscale.py tracks
+      - name: Match precipitation
+        run: timeout --kill-after=30s 65m python analysis/staged_analysis.py prec
+      - name: Match temperature
+        run: timeout --kill-after=30s 40m python analysis/staged_analysis.py tmean
+      - name: Audit common-support grids
+        run: timeout --kill-after=30s 15m python analysis/weather_hotspots_multiscale.py maps
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: multiscale-gps-audit
+          path: |
+            multiscale_maps/
+            staged_results/tracks/
+            staged_results/prec/
+            staged_results/tmean/
+          if-no-files-found: warn
+      - name: Render adequately supported resolutions
+        run: |
+          for size in 250 500 1000 2000; do
+            if find multiscale_maps -name "*_${size}_cells.csv" | grep -q .; then
+              python analysis/cartographic_weather_atlas.py multiscale_maps "cartographic_multiscale/${size}" "${size}" || echo "Map rendering failed at ${size} m" >&2
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cartographic-multiscale
+          path: cartographic_multiscale/
+          if-no-files-found: warn
+      - name: Remove private files
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/sports_private"
