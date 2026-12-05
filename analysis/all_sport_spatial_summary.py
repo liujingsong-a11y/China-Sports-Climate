@@ -16,7 +16,9 @@ import national_analysis as na
 OUT=Path("sport_spatial_summary"); OUT.mkdir(exist_ok=True)
 SPORTS=("running","cycling","hiking","mountaineering")
 RES=(250,500,1000,2000)
+EXPECTED_ELIGIBLE=65725
 EXPECTED=65722
+EXPECTED_SPORT_COUNTS={'running':22315,'cycling':20521,'hiking':10936,'mountaineering':11950}
 
 def tracks():
     h.CELL=250
@@ -108,9 +110,12 @@ def maps():
         audit[v+"_matched"]=int(q[v].notna().sum())
     q=q.dropna(subset=["prec","tmean"])
     audit["complete_two"]=len(q)
+    audit["source_sport_counts"]=q.sport.value_counts().to_dict()
+    q["sport"]=q.sport.replace({"mountain_biking":"cycling","road_cycling":"cycling"})
     audit["sport_counts"]=q.sport.value_counts().to_dict()
     (OUT/"coverage.json").write_text(json.dumps(audit,indent=2))
-    if len(q)!=EXPECTED or audit["cities"]!=30 or audit["eligible"]!=EXPECTED:
+    print("Coverage audit:",audit,flush=True)
+    if len(q)!=EXPECTED or audit["cities"]!=30 or audit["eligible"]!=EXPECTED_ELIGIBLE or audit["sport_counts"]!=EXPECTED_SPORT_COUNTS:
         raise RuntimeError("Reference sample not replicated; inspect coverage before inference")
     records=[]; estimates=[]
     for mode in ("rain","temperature"):
@@ -139,10 +144,13 @@ def maps():
                 estimates.append(dict(**meta,**a,**e,**b,positive_cells=int((p1>p0).sum()),
                          negative_cells=int((p1<p0).sum()),equal_cells=int((p1==p0).sum()),
                          min_delta_pp=float(100*(p1-p0).min()),max_delta_pp=float(100*(p1-p0).max())))
+            pd.DataFrame(records).to_csv(OUT/"support.csv",index=False)
+            pd.DataFrame(estimates).to_csv(OUT/"diagnostics.csv",index=False)
+            print(mode,city,sport,"screened",flush=True)
     pd.DataFrame(records).to_csv(OUT/"support.csv",index=False)
     pd.DataFrame(estimates).to_csv(OUT/"diagnostics.csv",index=False)
     (OUT/"README.txt").write_text(
-       "All four sports and 30 archive cities screened. Same weather strata, common year-month weights, "
+       "All four sports and 30 archive cities screened. Road cycling and mountain biking pooled into cycling; sample checked against reference sport counts. Same weather strata, common year-month weights, "
        "minimum 10 tracks and 5 dates per group per cell as previous analysis. At least 5 shared supported cells for diagnostic reporting. "
        "Metrics apply only to shared supported cells; Gini is not participation inequality, TV normalizes cell occupancy mass, "
        "Jaccard compares cells above a pooled upper quartile, local AEQD distances are based on weighted cell centres. "
