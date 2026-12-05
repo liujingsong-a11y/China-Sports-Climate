@@ -1,4 +1,4 @@
-name: All-sport spatial sensitivity and support audit
+name: All-sport spatial sensitivity and support audit (corrected sample guard)
 on:
   workflow_dispatch:
   push:
