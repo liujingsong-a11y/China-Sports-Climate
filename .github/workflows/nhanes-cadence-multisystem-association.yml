@@ -545,7 +545,8 @@ jobs:
           keep=['SEQN','cycle','RIDAGEYR','RIAGENDR','RIDRETH3','BMXBMI','BMXWAIST','INDFMPIR','smoking','wake','logsteps_consensus','logmims','eligible','died','months','cause','valid_days','cvd','cancer','diabetes','bpmed','dmmed','alcohol_group','alcohol_adjust','BPXPLS','SBP','DBP','MGDCGSZ','ALMI','BMXHT','any_limit','walk_aid','mobility_limit','peak30_cadence','cadence_p90','grip_max','grip_max_effort','ALM','ALM_BMI','weak_fnih','weak_effort','low_mass_fnih','weak_ewgsop','low_mass_ewgsop','combined_fnih','combined_ewgsop','grip_ALM']+domain_cols+main+bench
           p['high_share60']=p.consensus_part_high/p.mims.where(p.mims>0)
           assert p.high_share60.dropna().between(-1e-8,1+1e-8).all()
-          assert ((p.high_share60.eq(0))==p.no_high60.eq(1)).all()
+          valid_share=p.high_share60.notna()
+          assert ((p.loc[valid_share,'high_share60'].eq(0))==p.loc[valid_share,'no_high60'].eq(1)).all()
           p['logUACR']=np.log(p.URDACT.where(p.URDACT>0))
           p['logALT']=np.log(p.LBXSATSI.where(p.LBXSATSI>0))
           p['logAST']=np.log(p.LBXSASSI.where(p.LBXSASSI>0))
@@ -555,6 +556,9 @@ jobs:
           p['pulse_pressure']=p.SBP-p.DBP
           p['WHtR']=p.BMXWAIST/p.BMXHT
           additional=['high_share60','med','LBXGH','LBXTC','LBDHDD','nonHDL','LBDLDL','logTG','logGlu','logIns','logHOMA','TyG','DXDTOFAT','DXDTOPF','DXDTRPF','DXXTRFAT','logUACR','logALT','logAST','logGGT','logWBC','logNLR','pulse_pressure','WHtR']+["LBXSCR","LBXSBU","LBXSUA","LBXSAL","LBXSATSI","LBXSASSI","LBXSGTSI","LBXSAPSI","LBXSTB","LBXSTP","LBXSCA","LBXSPH","LBXSNASI","LBXSKSI","LBXSCLSI","LBXSOSSI"]+["LBXWBCSI","LBXHGB","LBXHCT","LBXRBCSI","LBXPLTSI","LBXMCVSI","LBXRDW","LBXNEPCT","LBXLYPCT","LBXMOPCT","LBXEOPCT","LBXBAPCT"]
+          missing_additional=[c for c in additional if c not in p.columns]
+          print('UNAVAILABLE_ADDITIONAL_COLUMNS',missing_additional,flush=True)
+          for c in missing_additional:p[c]=np.nan
           keep=list(dict.fromkeys(keep+additional))
           # Complete design frame, including nonmonitored participants; fasting design is subset separately.
           ff=full[['SEQN','cycle','SDMVSTRA','SDMVPSU','WTMEC4','WTFAST4']].merge(p[keep],on=['SEQN','cycle'],how='left',validate='one_to_one')
@@ -637,7 +641,7 @@ jobs:
             tryCatch({
               m<-if(y=="died") svycoxph(f,design=z) else svyglm(f,design=z,family=if(y %in% binary) quasibinomial() else gaussian())
               beta<-unname(coef(m)[ex]);se<-sqrt(vcov(m)[ex,ex])
-              df<-if(y=="died") degf(z) else m$df.residual
+              df<-degf(z) # design degrees of freedom, common across model contrasts
               if(!is.finite(beta)||!is.finite(se)||se<=0||df<=1)stop("invalid estimate or df")
               crit<-qt(.975,df);p<-2*pt(-abs(beta/se),df)
               scale<-if(y=="died") "HR" else if(y %in% binary) "OR" else if(grepl("^log",y)) "geometric_mean_ratio" else "mean_difference"
