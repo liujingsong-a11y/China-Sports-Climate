@@ -1,0 +1,20 @@
+name: Youth PA figure aggregates
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'analysis/youth_pa/figure_aggregate.py'
+      - '.github/workflows/youth-pa-figure-aggregate.yml'
+permissions:
+  contents: read
+jobs:
+  aggregate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests pandas numpy scipy statsmodels openpyxl scikit-learn
+      - run: python analysis/youth_pa/figure_aggregate.py
