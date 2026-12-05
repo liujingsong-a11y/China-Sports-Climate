@@ -58,6 +58,54 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
     lo=anchor+l*M; hi=anchor+u*M; x=h.iloc[h.index.searchsorted(lo):h.index.searchsorted(hi)]; y=g.iloc[g.index.searchsorted(lo):g.index.searchsorted(hi)]
     vals.append((x.hr.median() if x.rr.sum()>=.7*(u-l)*60000 else np.nan,y.median() if len(y) else np.nan))
    return np.array(vals)
+  def meal_context(st):
+   prev=meal.loc[(meal.t>=st-180*M)&(meal.t<st)].sort_values('t')
+   if len(prev)==0: return 0.,180.
+   if prev.c.isna().any(): return np.nan,np.nan
+   return float(prev.c.sum()),float((st-prev.t.iloc[-1])/M)
+  def controls(st,en):
+   # Same session, same clock time, same duration; no logged exercise or meal during pseudo-event/recovery.
+   target=meal_context(st); candidates=[]
+   if not np.isfinite(target).all(): return []
+   for shift in range(-12,13):
+    if shift==0: continue
+    cs=st+pd.Timedelta(days=shift); ce=en+pd.Timedelta(days=shift)
+    if cs-30*M<h.index.min() or ce+60*M>h.index.max(): continue
+    if ((a.st<ce+60*M)&(a.en>cs-30*M)).any(): continue
+    if ((meal.t>=cs)&(meal.t<ce+60*M)).any(): continue
+    ctx=meal_context(cs)
+    if not np.isfinite(ctx).all(): continue
+    # Calipers set before examining new outcomes; same recent meal status.
+    if (target[1]<180)!=(ctx[1]<180): continue
+    if abs(target[0]-ctx[0])>50 or abs(target[1]-ctx[1])>60: continue
+    cb=bins(cs,np.arange(-30,1,5)); cz=bins(ce,np.arange(0,61,5))
+    if (np.isfinite(cb).sum(axis=0)<5).any() or np.isfinite(cz[6:]).all(axis=1).sum()<5: continue
+    score=abs(target[0]-ctx[0])/50+abs(target[1]-ctx[1])/60+abs(shift)*.01
+    candidates.append((score,cb,cz,abs(target[0]-ctx[0]),abs(target[1]-ctx[1])))
+   return sorted(candidates,key=lambda v:v[0])[:3]
+  def paired_metrics(b,z,cb,cz):
+   bb=np.nanmedian(b,axis=0); cc=np.nanmedian(cb,axis=0)
+   x=z-bb; y=cz-cc; rec={}
+   for label,lo,hi in [('early',0,6),('late',6,12)]:
+    u=x[lo:hi]; v=y[lo:hi]; ok=np.isfinite(u).all(axis=1)&np.isfinite(v).all(axis=1)
+    if ok.sum()<4: continue
+    u=u[ok]; v=v[ok]
+    for j,n in enumerate(('hr','g')):
+     rec[f'{label}_{n}_ex_abs']=np.mean(np.abs(u[:,j])); rec[f'{label}_{n}_ctrl_abs']=np.mean(np.abs(v[:,j]))
+     rec[f'{label}_{n}_excess_abs']=np.mean(np.abs(u[:,j])-np.abs(v[:,j]))
+     rec[f'{label}_{n}_excess_signed']=np.mean(u[:,j]-v[:,j])
+    for hb in (5,10,15):
+     for gb in (.3,.5,.8):
+      xx=(np.abs(u[:,0])>hb)!=(np.abs(u[:,1])>gb)
+      yy=(np.abs(v[:,0])>hb)!=(np.abs(v[:,1])>gb)
+      tag=f'{label}_h{hb}_g{gb}'
+      rec[tag+'_ex']=xx.mean(); rec[tag+'_ctrl']=yy.mean()
+      rec[tag+'_excess']=xx.mean()-yy.mean()
+    # Continuous discrepancy, with prespecified scale sensitivity.
+    for hs,gs in ((5,.3),(10,.5),(15,.8)):
+     delta=np.abs(np.abs(u[:,0])/hs-np.abs(u[:,1])/gs)-np.abs(np.abs(v[:,0])/hs-np.abs(v[:,1])/gs)
+     rec[f'{label}_continuous_h{hs}_g{gs}']=delta.mean()
+   return rec
   for i,r in a.iterrows():
    st,en=r.st,r.en; dur=(en-st)/M
    key={'person':person,'session':s,'event':int(i)}
@@ -81,6 +129,13 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
    for k in range(4):
     pp=z[6:9,0]; gg=z[6+k:9+k,1]; good=np.isfinite(pp)&np.isfinite(gg)
     rec[f'lag{k*5}']=np.mean((np.abs(gg[good]-bg)>.5).astype(float)-(np.abs(pp[good]-bh)>10).astype(float)) if good.sum()==3 else np.nan
+   candidates=controls(st,en)
+   rec['matched_controls']=len(candidates)
+   if candidates:
+    metrics=pd.DataFrame([paired_metrics(b,z,cb,cz) for _,cb,cz,_,_ in candidates])
+    rec.update({'paired_'+k:float(v) for k,v in metrics.mean().items()})
+    rec['paired_carb_gap']=float(np.mean([v[3] for v in candidates]))
+    rec['paired_mealtime_gap']=float(np.mean([v[4] for v in candidates]))
    rows.append(rec); audit.append(dict(key,reason='included'))
  except Exception as e: audit.append({'session':s,'reason':'session error: '+str(e)})
 d=pd.DataFrame(rows); au=pd.DataFrame(audit)
@@ -101,3 +156,28 @@ if q.person.nunique()>=15 and len(q)>q.person.nunique()+8:
  m=smf.ols('mismatch ~ dose + duration + carbs + base_hr + base_g + C(person)',q).fit(cov_type='cluster',cov_kwds={'groups':q.person})
  names=['dose','duration','carbs','base_hr','base_g']; ci=m.conf_int(); result=pd.DataFrame({'coef':m.params,'se':m.bse,'p':m.pvalues,'lo':ci[0],'hi':ci[1]}).loc[names]
  result.to_csv(out/'model.csv'); print(result.to_string())
+
+# Equal participant weighting; control reuse handled within participant cluster.
+matched=d[d.matched_controls>0]
+print('MATCHED:',len(matched),'events;',matched.person.nunique(),'people;',int(matched.matched_controls.sum()),'matches')
+res2=[]
+for col in [c for c in d if c.startswith('paired_')]:
+ v=matched.groupby('person')[col].mean().dropna().to_numpy(); n=len(v)
+ if n<2: continue
+ boot=rng.choice(v,(4000,n),replace=True).mean(axis=1)
+ res2.append(dict(metric=col,n=n,events=int(matched[col].notna().sum()),mean=v.mean(),lo=np.quantile(boot,.025),hi=np.quantile(boot,.975)))
+pd.DataFrame(res2).to_csv(out/'matched_controls.csv',index=False)
+print(pd.DataFrame(res2).to_string(index=False))
+# Matched-event continuous outcomes across participants (no causal interpretation).
+for phase in ('early','late'):
+ cols=[f'paired_{phase}_hr_excess_abs',f'paired_{phase}_g_excess_abs']
+ if not all(k in matched for k in cols): continue
+ pp=matched.groupby('person')[cols].mean().dropna()
+ if len(pp)<10: continue
+ from scipy.stats import spearmanr
+ rho,pv=spearmanr(pp.iloc[:,0],pp.iloc[:,1])
+ draws=[]
+ for _ in range(4000):
+  ix=rng.integers(0,len(pp),len(pp)); q=pp.iloc[ix]
+  if q.iloc[:,0].nunique()>1 and q.iloc[:,1].nunique()>1: draws.append(spearmanr(q.iloc[:,0],q.iloc[:,1]).statistic)
+ print('MATCHED participant correlation:',phase,'n=',len(pp),'rho=',rho,'p=',pv,'CI=',np.quantile(draws,[.025,.975]).tolist())
