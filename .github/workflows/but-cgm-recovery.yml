@@ -1,0 +1,53 @@
+name: BUT CGM recovery analysis
+on:
+  push:
+    branches: [but-cgm-recovery]
+    paths:
+      - 'but_cgm/**'
+      - '.github/workflows/but-cgm-recovery.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: pip install 'pandas>=2.2,<3' numpy statsmodels awscli
+      - name: Download all sessions CSV files from official mirror
+        run: |
+          aws s3 sync --no-sign-request s3://physionet-open/but-cgm/1.0.0/ data/ --exclude '*' --include '*.csv' --include 'SHA256SUMS.txt' --include 'LICENSE.txt' --only-show-errors
+          du -sh data
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib
+          root=Path('data')
+          n=0
+          for line in (root/'SHA256SUMS.txt').read_text().splitlines():
+              if not line.strip(): continue
+              digest,name=line.split(maxsplit=1)
+              name=name.lstrip('*')
+              if not name.endswith('.csv'): continue
+              p=root/name
+              assert p.is_file(), name
+              with p.open('rb') as f: actual=hashlib.file_digest(f,'sha256').hexdigest()
+              assert actual==digest.lower(), name
+              n+=1
+          assert n>0
+          assert len([p for p in root.iterdir() if p.is_dir() and p.name.isdigit()])==65
+          print('Verified CSV files:',n)
+          PY
+      - name: Analyze
+        run: python but_cgm/recovery.py data results
+      - name: Upload aggregate results only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: but-cgm-aggregate-results
+          path: results/
+          if-no-files-found: warn
