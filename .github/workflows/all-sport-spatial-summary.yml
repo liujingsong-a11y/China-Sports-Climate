@@ -1,0 +1,53 @@
+name: All-sport spatial sensitivity and support audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/all-sport-spatial-summary.yml'
+permissions:
+  contents: read
+concurrency:
+  group: all-sport-spatial-summary
+  cancel-in-progress: false
+jobs:
+  analysis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 260
+    env:
+      SPORTS_MATCH_YEARS: '2016:2024'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas requests xarray netCDF4 scipy statsmodels patsy linearmodels pyhdfe matplotlib pyproj
+      - name: Validate spatial diagnostics and block bootstrap
+        run: |
+          python -m py_compile analysis/all_sport_spatial_summary.py
+          python analysis/all_sport_spatial_summary.py test
+      - name: Extract all four sports in 30 archive cities
+        run: timeout --kill-after=30s 75m python analysis/all_sport_spatial_summary.py tracks
+      - name: Match precipitation
+        run: timeout --kill-after=30s 65m python analysis/staged_analysis.py prec
+      - name: Match mean temperature
+        run: timeout --kill-after=30s 50m python analysis/staged_analysis.py tmean
+      - name: Calculate four-resolution spatial diagnostics
+        run: timeout --kill-after=30s 55m python analysis/all_sport_spatial_summary.py maps
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: all-sport-spatial-summary
+          path: |
+            sport_spatial_summary/
+            staged_results/tracks/
+            staged_results/prec/
+            staged_results/tmean/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Remove private source data
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/sports_private"
