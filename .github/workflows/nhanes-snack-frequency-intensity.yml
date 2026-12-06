@@ -299,7 +299,7 @@ jobs:
               # 15.047 is a lower movement threshold, not MVPA; use only as sensitivity.
               wearok=np.isin(wear,[1,2])&np.isin(flags,clean)&np.isfinite(mv)&(mv>=0)
               sg=(wear==1)&wearok
-              snames=['freq','time','signal','total','peak30','wake','mvpa','mvpa_signal','other_signal']
+              snames=['freq','time','signal','total','peak30','wake','mvpa','mvpa_signal','other_signal','spread','weekend','long_time']
               for lab,cut,gap in [('main',19.614,0),('spaced',19.614,30),('lower',15.047,0)]:
                   outm={k:np.full(len(a),np.nan) for k in snames}
                   for h in range(len(a)):
@@ -324,6 +324,12 @@ jobs:
                       outm['freq'][h]=len(selected);outm['time'][h]=le[selected].sum();outm['signal'][h]=sig
                       outm['total'][h]=tot;outm['peak30'][h]=np.partition(m,-30)[-30:].mean();outm['wake'][h]=g.sum()
                       outm['mvpa'][h]=act.sum();outm['mvpa_signal'][h]=mv[h,act].sum();outm['other_signal'][h]=tot-sig
+                      outm['weekend'][h]=float(a.PAXDAYWM.iloc[h] in (1,7))
+                      outm['long_time'][h]=le[complete&(le>5)].sum()
+                      if len(selected)>=2:
+                          mids=(st[selected]+en[selected]-1)//2
+                          pos=np.cumsum(g)[mids]/g.sum()
+                          outm['spread'][h]=2*np.abs(pos[:,None]-pos[None,:]).sum()/(len(pos)*(len(pos)-1))
                       assert 2*len(selected)<=outm['time'][h]<=5*len(selected)
                       assert sig<=tot+1e-6
                   for k,vv in outm.items():z[f'es_{lab}_{k}']=vv
@@ -343,6 +349,8 @@ jobs:
               avg.loc[count<4,:]=np.nan
               for c in cols:person[c]=avg[c].to_numpy()
               person[pre+'days']=count.to_numpy()
+              person[pre+'spread_days']=use.groupby('SEQN')[pre+'spread'].count().reindex(person.SEQN).fillna(0).to_numpy()
+              person.loc[person[pre+'spread_days']<3,pre+'spread']=np.nan
               person[pre+'intensity']=person[pre+'signal']/person[pre+'time'].replace(0,np.nan)
               person[pre+'duration']=person[pre+'time']/person[pre+'freq'].replace(0,np.nan)
               ecov.append(dict(definition=lab,n=int((count>=4).sum()),nonzero=int((person[pre+'freq']>0).sum()),freq_quantiles=person[pre+'freq'].quantile([.1,.25,.5,.75,.9]).to_dict(),intensity_quantiles=person[pre+'intensity'].quantile([.1,.25,.5,.75,.9]).to_dict()))
@@ -684,6 +692,10 @@ jobs:
             d$logtotal<-log1p(d[[paste0(pre,"total")]])
             d$logother<-log1p(d[[paste0(pre,"other_signal")]])
             d$estime<-d[[paste0(pre,"time")]]
+            d$logtime<-log1p(d$estime)
+            d$weekend<-d[[paste0(pre,"weekend")]]
+            d$longtime<-log1p(d[[paste0(pre,"long_time")]])
+            d$spread<-d[[paste0(pre,"spread")]]*10
             d$presence<-ifelse(is.na(d$F),NA,as.numeric(d$F>0))
             # Center using first cycle only, freeze across cycles.
             ref<-d$cycle==2011 & is.finite(d$I) & d$F>0 & d$RIDAGEYR>=20
@@ -713,6 +725,7 @@ jobs:
                   n<-sum(ok)
                   cv[[length(cv)+1]]<-data.frame(def=def,y=y,cohort=cohort,cycle=yr,model=model,n=n)
                   if(n<250)next
+                  if(model=="presence" && min(sum(frame$presence[ok]==0),sum(frame$presence[ok]==1))<50)next
                   dd<-des[ok,]
                   tryCatch({
                     m<-svyglm(reformulate(c(nu,ex),response=y),design=dd)
@@ -751,6 +764,89 @@ jobs:
           print("PRIMARY SNACK TERMS");print(z[primary,c("y","cohort","term","n_11","n_13","beta_11","lo_11","hi_11","beta_13","lo_13","hi_13","p_rep","q_rep")],row.names=FALSE)
           print("SENSITIVITY TOP");print(head(z[!primary,][order(z$p_rep[!primary]),c("def","model","y","cohort","term","n_11","n_13","beta_11","beta_13","p_rep")],30),row.names=FALSE)
           if(length(errors)){e<-do.call(rbind,errors);write.csv(e,"results/errors.csv",row.names=FALSE);print(head(e,20),row.names=FALSE)}
+          # Post-hoc robustness audit; original discovery FDR remains unchanged.
+          audit<-list();support<-list();fail<-list()
+          add<-function(row) audit[[length(audit)+1]]<<-row
+          for(def in c("main","spaced","lower")){
+            pre<-paste0("es_",def,"_")
+            d$F<-log2(1+d[[paste0(pre,"freq")]])
+            d$J<-d[[paste0(pre,"intensity")]]/10
+            d$T<-log1p(d[[paste0(pre,"time")]])
+            d$O<-log1p(d[[paste0(pre,"other_signal")]])
+            d$V<-log1p(d[[paste0(pre,"total")]])
+            d$L<-log1p(d[[paste0(pre,"long_time")]])
+            d$S<-10*d[[paste0(pre,"spread")]]
+            d$D<-d[[paste0(pre,"days")]]
+            d$W<-d[[paste0(pre,"wake")]]
+            d$WE<-d[[paste0(pre,"weekend")]]
+            d$positive<-d[[paste0(pre,"freq")]]>0
+            adj<-c("ns(RIDAGEYR,df=3)","RIAGENDR","RIDRETH3","INDFMPIR","smoking","alcohol_group","alcohol_adjust","ns(BMXBMI,df=3)","BMXHT","cvd","cancer","diabetes","D","W","WE")
+            for(y in c("grip_max","grip_max_effort","MGDCGSZ","ALMI","ALM_BMI","nonHDL","logHOMA","logTG","TyG","SBP","BPXPLS","LBDHDD","LBXGH","logGlu","logIns","DBP")){
+              wt<-if(y %in% c("logTG","logHOMA","logGlu","logIns","TyG"))"WTFAST4" else "WTMEC4"
+              med<-if(y %in% c("LBDHDD","nonHDL","logTG"))"med" else if(y=="TyG")c("med","dmmed") else if(y %in% c("logHOMA","LBXGH","logGlu","logIns"))"dmmed" else if(y %in% c("BPXPLS","SBP","DBP"))"bpmed" else character()
+              for(yr in c(2011,2013)){
+                frame<-d[d$cycle==yr & is.finite(d[[wt]]) & d[[wt]]>0,]
+                pop<-!is.na(frame$RIDAGEYR)&frame$RIDAGEYR>=20
+                if(y %in% c("ALMI","ALM_BMI"))pop<-pop&frame$RIDAGEYR<=59
+                des<-svydesign(ids=~SDMVPSU,strata=~SDMVSTRA,weights=as.formula(paste0("~",wt)),nest=TRUE,data=frame)
+                for(model in c("fixed_dose","total_only","fixed_dose_5days","fixed_dose_weekend","fixed_dose_no_disease","fixed_dose_long","spread","fixed_dose_sex_f","fixed_dose_sex_m","fixed_dose_20_59","fixed_dose_60plus")){
+                  if(def!="main" && !model %in% c("fixed_dose","spread"))next
+                  if(!y %in% c("grip_max","grip_max_effort","MGDCGSZ") && !model %in% c("fixed_dose","total_only","spread"))next
+                  terms<-c("F","T","J","O");term<-"F"
+                  if(model=="total_only")terms<-c("F","V")
+                  if(model=="fixed_dose_long")terms<-c(terms,"L")
+                  if(model=="spread"){terms<-c(terms,"S");term<-"S"}
+                  f<-reformulate(c(adj,med,terms),response=y)
+                  vars<-all.vars(f)
+                  ok<-pop&frame$positive&complete.cases(frame[,vars,drop=FALSE])
+                  if(model=="fixed_dose_5days")ok<-ok&frame$D>=5
+                  if(model=="fixed_dose_weekend")ok<-ok&frame$WE>0&frame$WE<1
+                  if(model=="fixed_dose_no_disease")ok<-ok&frame$cvd==0&frame$cancer==0&frame$diabetes==0
+                  if(model=="fixed_dose_sex_f")ok<-ok&frame$RIAGENDR=="2"
+                  if(model=="fixed_dose_sex_m")ok<-ok&frame$RIAGENDR=="1"
+                  if(model=="fixed_dose_20_59")ok<-ok&frame$RIDAGEYR<60
+                  if(model=="fixed_dose_60plus")ok<-ok&frame$RIDAGEYR>=60
+                  ok[is.na(ok)]<-FALSE
+                  n<-sum(ok)
+                  if(n<250){support[[length(support)+1]]<-data.frame(def,y,yr,model,n,df=NA,vif=NA,reason="n<250");next}
+                  dd<-des[ok,]
+                  tryCatch({
+                    df<-degf(dd);if(df<8)stop("insufficient design df")
+                    # Drop a nuisance covariate only when it is constant in the defined subgroup.
+                    tt<-attr(stats::terms(f),"term.labels")
+                    tt<-tt[vapply(tt,function(t){v<-all.vars(as.formula(paste0("~",t)));all(vapply(v,function(k)length(unique(frame[[k]][ok]))>1,logical(1)))},logical(1))]
+                    if(!term %in% tt)stop("exposure constant")
+                    f<-reformulate(tt,response=y)
+                    # Weighted VIF and residual exposure support on the actual fitted rows.
+                    nuisance<-setdiff(tt,term)
+                    aux<-lm(reformulate(nuisance,response=term),data=frame[ok,],weights=frame[[wt]][ok])
+                    vif<-1/(1-summary(aux)$r.squared)
+                    support[[length(support)+1]]<-data.frame(def,y,yr,model,n,df,vif,reason=ifelse(vif>10,"high VIF","ok"))
+                    if(!is.finite(vif)||vif>10)next
+                    m<-svyglm(f,dd)
+                    b<-coef(m)[term];se<-sqrt(vcov(m)[term,term])
+                    if(!is.finite(b)||!is.finite(se)||se<=0)stop("invalid coefficient")
+                    add(data.frame(def,y,yr,model,term,n,df,vif,beta=unname(b),lo=unname(b-qt(.975,df)*se),hi=unname(b+qt(.975,df)*se),p=unname(2*pt(-abs(b/se),df))))
+                  },error=function(e)fail[[length(fail)+1]]<<-data.frame(def,y,yr,model,error=conditionMessage(e)))
+                }
+              }
+            }
+          }
+          if(length(support))write.csv(do.call(rbind,support),"results/snack_audit_support.csv",row.names=FALSE)
+          if(length(fail))write.csv(do.call(rbind,fail),"results/snack_audit_errors.csv",row.names=FALSE)
+          if(length(audit)){
+            aa<-do.call(rbind,audit)
+            write.csv(aa,"results/snack_audit_coefficients.csv",row.names=FALSE)
+            zz<-merge(aa[aa$yr==2011,],aa[aa$yr==2013,],by=c("def","y","model","term"),suffixes=c("_11","_13"))
+            zz$p_rep<-ifelse(sign(zz$beta_11)==sign(zz$beta_13),pmax(zz$p_11,zz$p_13),1)
+            zz$q_rep<-NA_real_
+            primary<-zz$def=="main"&zz$model=="fixed_dose"
+            zz$q_rep[primary]<-p.adjust(zz$p_rep[primary],"BH",n=17)
+            spread<-zz$def=="main"&zz$model=="spread"
+            zz$q_rep[spread]<-p.adjust(zz$p_rep[spread],"BH",n=17)
+            write.csv(zz,"results/snack_audit_replication.csv",row.names=FALSE)
+            print("FIXED DOSE AUDIT (POST HOC)");print(zz[primary|spread|zz$y=="grip_max",c("def","y","model","term","n_11","n_13","vif_11","vif_13","beta_11","lo_11","hi_11","beta_13","lo_13","hi_13","p_rep","q_rep")],row.names=FALSE)
+          }
           RS
       - uses: actions/upload-artifact@v4
         if: always()
