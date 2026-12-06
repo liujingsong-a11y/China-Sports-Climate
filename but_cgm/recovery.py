@@ -138,7 +138,7 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
    if typ in ('nan','none',''): return 'missing activity type'
    if 'cpet' in typ: return 'CPET'
    # Align complete one-minute windows to both signals; require 80% valid ACC blocks per minute.
-   values=[]; rhythm=[]
+   values=[]; rhythm=[]; minute_positions=[]
    for k in range(int(dur)):
     lo=st+k*M; hi=lo+M; day=lo.normalize()
     if hi>day+pd.Timedelta(days=1): continue
@@ -150,7 +150,7 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
     if len(aa)<10: continue
     hh=h.iloc[h.index.searchsorted(lo):h.index.searchsorted(hi)]
     if not 42000<=hh.rr.sum()<=72000: continue
-    values.append([np.mean(aa[:,0]),np.mean(aa[:,1]),float(np.median(aa[:,2])),hh.hr.median()])
+    values.append([np.mean(aa[:,0]),np.mean(aa[:,1]),float(np.median(aa[:,2])),hh.hr.median()]); minute_positions.append(k)
     if typ in ('walking','running'): rhythm.extend(aa[:,3:].tolist())
    if len(values)<.7*int(dur): return 'paired ACC/HR coverage'
    v=np.asarray(values); base=float(pre.mean())
@@ -174,6 +174,18 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
     rec['dominant_frequency_all']=float(np.nanmedian(ry[:,4]))
     rec['dominant_frequency']=float(np.nanmedian(ry[:,0])) if goodfreq.mean()>=.5 else np.nan
     rec['frequency_cv']=float(np.nanstd(ry[:,0])/np.nanmean(ry[:,0])) if goodfreq.mean()>=.5 else np.nan
+   # Temporal-order analysis: use fixed elapsed-time thirds, not quantiles of valid samples.
+   pos=np.asarray(minute_positions); third=int(dur//3)
+   early=pos<third; late=pos>=int(dur)-third
+   if third>=5 and early.sum()>=.8*third and late.sum()>=.8*third:
+    rec['hr_timing10']=float((v[late,3].mean()-v[early,3].mean())/10)
+    rec['motion_timing']=float(np.log(max(v[late,0].mean(),1e-9)/max(v[early,0].mean(),1e-9)))
+    rec['hr_sd']=float(v[:,3].std()/10)
+    if not ((other.st<en+45*M)&(other.en>en)).any() and not ((meal.t>=en)&(meal.t<en+45*M)).any():
+     post=g.iloc[g.index.searchsorted(en+15*M):g.index.searchsorted(en+45*M)]
+     last=g.iloc[g.index.searchsorted(en-15*M):g.index.searchsorted(en)]
+     if len(post)>=5 and len(last)>=2:
+      rec['post_glucose']=float(post.mean()); rec['late_glucose']=float(last.mean())
    accrows.append(rec)
    return 'included'
   def history_event(i,r):
@@ -660,3 +672,37 @@ if not ad.empty and 'spectral_concentration' in ad:
    delta=(losses[ref]-losses.rhythm).to_numpy();nn=len(delta);boot=rng.choice(delta,(4000,nn),replace=True).mean(axis=1)
    gr.append(dict(comparison='rhythm vs '+ref,n=nn,events=len(pq),mae_improvement=delta.mean(),lo=np.quantile(boot,.025),hi=np.quantile(boot,.975)))
   pd.DataFrame(gr).to_csv(out/'rhythm_loso.csv',index=False);print('RHYTHM LOSO:');print(pd.DataFrame(gr).to_string(index=False))
+
+# Round 8: temporal ordering of cardiac load, not average intensity or historical duration.
+# Primary endpoint is future CGM 15-45 min after a meal/exercise-free recovery interval.
+# All inference is exploratory; no causal claims; report missingness and all tests.
+if not ad.empty and 'hr_timing10' in ad and 'post_glucose' in ad:
+ from statsmodels.stats.multitest import multipletests
+ cols=['hr_timing10','motion_timing','hr_sd','hr','logmotion','duration','base','slope','base_sd','carbs','meal_gap','sinclock','cosclock','post_glucose','late_glucose']
+ tq=ad.dropna(subset=cols).copy()
+ tq['hr10']=tq.hr/10
+ tq['person_activity']=tq.person.astype(str)+'|'+tq.activity.astype(str)
+ print('TIMING AUDIT:',json.dumps({'available_events':len(ad),'timing_eligible':int(ad.hr_timing10.notna().sum()),'complete_recovery_events':len(tq),'people':int(tq.person.nunique())}))
+ timing=[]
+ def timing_fit(d,label,group='person',add='',equal=False):
+  q=d[d.groupby(group)[group].transform('size')>=2].copy()
+  if q.person.nunique()<15 or len(q)<q[group].nunique()+20:
+   print('TIMING SKIP:',label,len(q),q.person.nunique());return
+  # Adjust for total dose proxies, spread and external movement timing.
+  formula='post_glucose ~ hr_timing10 + motion_timing + hr_sd + hr10 + logmotion + duration + base + slope + base_sd + carbs + meal_gap + sinclock + cosclock + late_glucose + C('+group+')'+add
+  if group=='person': formula+=' + C(activity)'
+  mod=smf.wls(formula,q,weights=1/q.groupby('person').person.transform('size')) if equal else smf.ols(formula,q)
+  fit=mod.fit(cov_type='cluster',cov_kwds={'groups':q.person},use_t=True)
+  if fit.df_resid<10 or np.linalg.matrix_rank(fit.model.exog)<fit.model.exog.shape[1]:
+   print('TIMING RANK/DF WARNING:',label,fit.df_resid);return
+  l,u=fit.conf_int().loc['hr_timing10']
+  timing.append(dict(spec=label,n=q.person.nunique(),events=len(q),coef=fit.params.hr_timing10,lo=l,hi=u,p=fit.pvalues.hr_timing10))
+ timing_fit(tq,'primary_same_person')
+ timing_fit(tq,'same_person_same_activity',group='person_activity')
+ timing_fit(tq,'equal_participant_weight',equal=True)
+ timing_fit(tq[tq.activity.isin(['walking','running'])],'walking_running')
+ if timing:
+  tt=pd.DataFrame(timing);tt['holm']=multipletests(tt.p,method='holm')[1]
+  tt.to_csv(out/'temporal_order_models.csv',index=False);print('TIMING MODELS:');print(tt.to_string(index=False))
+ else: print('TIMING NO ESTIMABLE MODELS')
+else: print('TIMING NO ELIGIBLE RECOVERY OUTCOME')
