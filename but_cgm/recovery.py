@@ -29,7 +29,7 @@ def read(p):
 def time(s): return pd.to_datetime(s,errors='coerce',format='mixed')
 def num(s): return pd.to_numeric(s,errors='coerce')
 M=pd.Timedelta(minutes=1)
-rows=[]; audit=[]
+rows=[]; audit=[]; history=[]; hist_audit=[]
 for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
  s=f.name; person=s[:3]
  try:
@@ -58,6 +58,39 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
     lo=anchor+l*M; hi=anchor+u*M; x=h.iloc[h.index.searchsorted(lo):h.index.searchsorted(hi)]; y=g.iloc[g.index.searchsorted(lo):g.index.searchsorted(hi)]
     vals.append((x.hr.median() if x.rr.sum()>=.7*(u-l)*60000 else np.nan,y.median() if len(y) else np.nan))
    return np.array(vals)
+  def history_event(i,r):
+   st,en=r.st,r.en; dur=(en-st)/M
+   if not 15<=dur<=180 or 'CPET' in str(r.get('Note','')).upper(): return 'duration/CPET'
+   if g.empty or st-24*60*M<g.index.min(): return 'history left censored'
+   prior=g.iloc[g.index.searchsorted(st-24*60*M):g.index.searchsorted(st)]
+   if len(prior)<.8*288: return 'history CGM coverage'
+   other=a.drop(index=i)
+   if ((other.st<en)&(other.en>st-30*M)).any(): return 'overlap'
+   if ((meal.t>=st)&(meal.t<en)).any(): return 'meal during exercise'
+   pre=g.iloc[g.index.searchsorted(st-30*M):g.index.searchsorted(st)]
+   ex=g.iloc[g.index.searchsorted(st):g.index.searchsorted(en)]
+   if len(pre)<5 or len(ex)<max(3,.75*dur/5): return 'CGM coverage'
+   base=float(pre.mean()); slope=float(np.polyfit((pre.index-st).total_seconds()/60,pre.values,1)[0])
+   x=h.iloc[h.index.searchsorted(st):h.index.searchsorted(en)]
+   cov=x.rr.sum()/(dur*60000)
+   if cov<.7 or cov>1.2 or not np.isfinite(vt1): return 'HR/VT1 coverage'
+   dose=float(x.loc[x.hr>vt1,'rr'].sum()/x.rr.sum())
+   prev=meal.loc[(meal.t>=st-180*M)&(meal.t<st)].sort_values('t')
+   if prev.c.isna().any(): return 'missing carbs'
+   carbs=float(prev.c.sum()) if len(prev) else 0.
+   meal_gap=float((st-prev.t.iloc[-1])/M) if len(prev) else 180.
+   rec=dict(person=person,session=s,event=int(i),duration=dur,dose=dose,base=base,slope=slope,carbs=carbs,meal_gap=meal_gap,clock=st.hour+st.minute/60,activity=str(r.get('Activity',r.get('Type',r.get('Sport','unknown')))),change=float(ex.mean()-base),abs_change=float(np.abs(ex-base).mean()),end_change=float(ex.tail(min(3,len(ex))).mean()-base))
+   for w in (6,12,24):
+    lo=st-w*60*M
+    # Union of completed logged activity intervals, clipping at history boundary.
+    iv=sorted([(max(t,lo),min(u,st)) for t,u in zip(other.st,other.en) if t<st and u>lo and u<=st and u>t])
+    merged=[]
+    for t,u in iv:
+     if merged and t<=merged[-1][1]: merged[-1]=(merged[-1][0],max(u,merged[-1][1]))
+     else: merged.append((t,u))
+    rec[f'prior{w}']=sum((u-t)/M for t,u in merged)/60
+   history.append(rec)
+   return 'included'
   def meal_context(st):
    prev=meal.loc[(meal.t>=st-180*M)&(meal.t<st)].sort_values('t')
    if len(prev)==0: return 0.,180.
@@ -107,6 +140,8 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
      rec[f'{label}_continuous_h{hs}_g{gs}']=delta.mean()
    return rec
   for i,r in a.iterrows():
+   try: hist_audit.append(history_event(i,r))
+   except Exception as e: hist_audit.append('history parse error: '+type(e).__name__)
    st,en=r.st,r.en; dur=(en-st)/M
    key={'person':person,'session':s,'event':int(i)}
    reason=None
@@ -181,3 +216,39 @@ for phase in ('early','late'):
   ix=rng.integers(0,len(pp),len(pp)); q=pp.iloc[ix]
   if q.iloc[:,0].nunique()>1 and q.iloc[:,1].nunique()>1: draws.append(spearmanr(q.iloc[:,0],q.iloc[:,1]).statistic)
  print('MATCHED participant correlation:',phase,'n=',len(pp),'rho=',rho,'p=',pv,'CI=',np.quantile(draws,[.025,.975]).tolist())
+
+# Independent exploratory history analysis: report every model, not only significant ones.
+hd=pd.DataFrame(history)
+print('HISTORY AUDIT:',json.dumps(pd.Series(hist_audit,dtype=str).value_counts().to_dict()))
+if not hd.empty:
+ print('HISTORY SAMPLE:',len(hd),'events;',hd.person.nunique(),'people')
+ hd['sinclock']=np.sin(2*np.pi*hd.clock/24); hd['cosclock']=np.cos(2*np.pi*hd.clock/24)
+ from statsmodels.stats.multitest import multipletests
+ results=[]
+ for w in (6,12,24):
+  pred=f'prior{w}'
+  for outcome in ('change','abs_change','end_change'):
+   q=hd.dropna(subset=[pred,outcome,'base','slope','dose','duration','carbs','meal_gap'])
+   q=q[q.groupby('person')[pred].transform('nunique')>1].copy()
+   if q.person.nunique()<12 or len(q)<q.person.nunique()+12: continue
+   for spec,covars in [('minimal','dose + duration + base + slope + C(person)'),('adjusted','dose + duration + base + slope + carbs + meal_gap + sinclock + cosclock + C(person)')]:
+    fit=smf.ols(f'{outcome} ~ {pred} + {covars}',q).fit(cov_type='cluster',cov_kwds={'groups':q.person},use_t=True)
+    l,u=fit.conf_int().loc[pred]
+    results.append(dict(window=w,outcome=outcome,spec=spec,people=q.person.nunique(),events=len(q),coef=fit.params[pred],lo=l,hi=u,p=fit.pvalues[pred]))
+ if results:
+  rr=pd.DataFrame(results); rr['p_fdr']=multipletests(rr.p,method='fdr_bh')[1]; rr.to_csv(out/'history_models.csv',index=False); print('HISTORY MODELS:'); print(rr.to_string(index=False))
+# Probe one raw ACC file without publishing raw signals; only HDF5 schema.
+try:
+ import subprocess
+ p=subprocess.run(['aws','s3','ls','--no-sign-request','s3://physionet-open/but-cgm/1.0.0/103001/'],capture_output=True,text=True,check=True)
+ fn=next(line.split()[-1] for line in p.stdout.splitlines() if line.endswith('_ACC.h5'))
+ subprocess.run(['aws','s3','cp','--no-sign-request','s3://physionet-open/but-cgm/1.0.0/103001/'+fn,'/tmp/but_acc_probe.h5','--only-show-errors'],check=True)
+ subprocess.run([sys.executable,'-m','pip','install','h5py','-q'],check=True)
+ import h5py
+ schema=[]
+ with h5py.File('/tmp/but_acc_probe.h5','r') as ff:
+  def inspect(name,obj):
+   if isinstance(obj,h5py.Dataset): schema.append(dict(name=name,shape=obj.shape,dtype=str(obj.dtype),attrs=list(obj.attrs.keys())))
+  ff.visititems(inspect)
+ print('ACC SCHEMA:',json.dumps(schema)); (out/'acc_schema.json').write_text(json.dumps(schema))
+except Exception as e: print('ACC PROBE FAILED:',type(e).__name__,str(e)[:200])
