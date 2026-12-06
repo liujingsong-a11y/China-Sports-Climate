@@ -186,6 +186,26 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
      last=g.iloc[g.index.searchsorted(en-15*M):g.index.searchsorted(en)]
      if len(post)>=5 and len(last)>=2:
       rec['post_glucose']=float(post.mean()); rec['late_glucose']=float(last.mean())
+   # Round 9: fixed recovery windows, exclude meals and additional logged exercise.
+   if 'hr_timing10' in rec:
+    rec['vt1']=vt1
+    rec['rel_timing10']=rec['hr_timing10']*100/vt1 if np.isfinite(vt1) else np.nan
+    rec['motion_cv']=float(v[:,0].std()/v[:,0].mean())
+    rec['timing_cov']=float(min(early.sum(),late.sum())/third)
+    # Minute-level HR contrast after adjusting for coincident dynamic acceleration.
+    lm=np.log(np.maximum(v[:,0],1e-9))
+    if np.std(lm)>1e-6:
+     X=np.column_stack([np.ones(len(lm)),lm])
+     rr=v[:,3]-X@np.linalg.lstsq(X,v[:,3],rcond=None)[0]
+     rec['hr_resid_timing10']=float((rr[late].mean()-rr[early].mean())/10)
+    for lo,hi in [(0,15),(15,30),(30,45),(30,60),(15,45)]:
+     if ((other.st<en+hi*M)&(other.en>en)).any() or ((meal.t>=en)&(meal.t<en+hi*M)).any(): continue
+     zz=g.iloc[g.index.searchsorted(en+lo*M):g.index.searchsorted(en+hi*M)]
+     if len(zz)>=int(np.ceil(.8*(hi-lo)/5)):
+      rec[f'post_{lo}_{hi}']=float(zz.mean())
+    # Negative control: glucose before exposure; do not adjust for the same outcome.
+    pre2=g.iloc[g.index.searchsorted(st-60*M):g.index.searchsorted(st-30*M)]
+    if len(pre2)>=5: rec['pre_control']=float(pre2.mean())
    accrows.append(rec)
    return 'included'
   def history_event(i,r):
@@ -706,3 +726,116 @@ if not ad.empty and 'hr_timing10' in ad and 'post_glucose' in ad:
   tt.to_csv(out/'temporal_order_models.csv',index=False);print('TIMING MODELS:');print(tt.to_string(index=False))
  else: print('TIMING NO ESTIMABLE MODELS')
 else: print('TIMING NO ELIGIBLE RECOVERY OUTCOME')
+
+# Round 9: targeted robustness on same cohort, no independent replication.
+if not ad.empty and 'hr_timing10' in ad and 'post_glucose' in ad:
+ import statsmodels.api as sm
+ from patsy import dmatrices
+ from scipy.linalg import qr
+ from statsmodels.stats.multitest import multipletests
+ from sklearn.model_selection import LeaveOneGroupOut
+ from sklearn.compose import ColumnTransformer
+ from sklearn.preprocessing import OneHotEncoder,StandardScaler
+ from sklearn.pipeline import make_pipeline
+ from sklearn.linear_model import Ridge
+ ad['hr10']=ad.hr/10
+ ad['person_activity']=ad.person.astype(str)+'|'+ad.activity.astype(str)
+ cov=['motion_timing','hr_sd','hr10','logmotion','duration','base','slope','base_sd','carbs','meal_gap','sinclock','cosclock','late_glucose']
+ primary=ad.dropna(subset=['hr_timing10','post_glucose']+cov).copy()
+ primary=primary[primary.groupby('person').person.transform('size')>=2]
+ results=[]
+ def fit9(data,label,outcome='post_glucose',x='hr_timing10',cs=None,group='person',equal=False,cluster='person'):
+  cs=cov if cs is None else cs
+  q=data.dropna(subset=[outcome,x]+cs).copy()
+  q=q[q.groupby(group)[group].transform('size')>=2]
+  if q.person.nunique()<12 or len(q)<q[group].nunique()+12:
+   print('R9 SKIP:',label,len(q),q.person.nunique());return
+  nuisance=' + '.join(cs+['C('+group+')']+(['C(activity)'] if group=='person' else []))
+  # Retain full estimable nuisance column space even if redundant dummy/constant columns exist.
+  yy,zz=dmatrices(outcome+' ~ '+nuisance,q,return_type='dataframe')
+  Z=zz.to_numpy(); y=yy.to_numpy().ravel(); xx=q.loc[zz.index,x].to_numpy()
+  w=1/q.loc[zz.index].groupby('person').person.transform('size').to_numpy() if equal else np.ones(len(y))
+  _,R,piv=qr(Z*np.sqrt(w[:,None]),mode='economic',pivoting=True)
+  diag=np.abs(np.diag(R)); tol=np.finfo(float).eps*max(Z.shape)*(diag[0] if len(diag) else 1)
+  rank=int((diag>tol).sum()); Z=Z[:,sorted(piv[:rank])]
+  X=np.column_stack([Z,xx])
+  if np.linalg.matrix_rank(X)<=rank or len(y)-rank-1<10:
+   print('R9 NONESTIMABLE:',label,len(y),rank);return
+  groups=q.loc[zz.index,cluster].to_numpy()
+  mod=sm.WLS(y,X,weights=w).fit(cov_type='cluster',cov_kwds={'groups':groups},use_t=True)
+  l,u=mod.conf_int()[-1]
+  results.append(dict(spec=label,outcome=outcome,predictor=x,n=q.person.nunique(),events=len(q),df_resid=mod.df_resid,coef=mod.params[-1],lo=l,hi=u,p=mod.pvalues[-1]))
+  return q,X,Z,y,w,groups,mod
+ p9=fit9(primary,'replicate_primary')
+ fit9(primary,'same_person_activity',group='person_activity')
+ fit9(primary,'equal_person_weights',equal=True)
+ fit9(primary[primary.activity.isin(['walking','running'])],'walking_running_rank_repaired')
+ fit9(primary[~primary.activity.str.contains('cycling|biking',case=False,regex=True)],'exclude_cycling')
+ fit9(primary,'without_end_glucose',cs=[v for v in cov if v!='late_glucose'])
+ fit9(primary,'parsimonious_same_activity',group='person_activity',cs=['motion_timing','hr10','logmotion','duration','base','slope','carbs','meal_gap','late_glucose'])
+ fit9(primary,'motion_adjusted_HR_timing',x='hr_resid_timing10')
+ fit9(primary,'motion_variability_adjusted',cs=cov+['motion_cv'])
+ fit9(primary[primary.timing_cov>=.9],'high_coverage')
+ fit9(primary,'CPET_relative_timing',x='rel_timing10')
+ for lo,hi in [(0,15),(15,30),(30,45),(30,60)]:
+  endpoint=f'post_{lo}_{hi}'
+  if endpoint in ad:
+   fit9(ad,f'window_{lo}_{hi}',outcome=endpoint)
+   fit9(primary,f'primary_cohort_window_{lo}_{hi}',outcome=endpoint)
+ # Negative-control association (pre-exercise outcome): omit baseline and late glucose to avoid conditioning on downstream measures.
+ if 'pre_control' in ad:
+  fit9(primary,'pre_exercise_negative_control',outcome='pre_control',cs=['motion_timing','hr_sd','hr10','logmotion','duration','carbs','meal_gap','sinclock','cosclock'])
+ if p9:
+  q,X,Z,y,w,groups,model=p9
+  uniq=np.unique(groups); indices={p:np.flatnonzero(groups==p) for p in uniq}
+  loo=[]
+  for p in uniq:
+   keep=groups!=p
+   loo.append(float(np.linalg.lstsq(X[keep],y[keep],rcond=None)[0][-1]))
+  print('R9 LEAVE ONE OUT:',json.dumps({'n':len(loo),'min':min(loo),'max':max(loo),'positive_fraction':float(np.mean(np.asarray(loo)>0))}))
+  # Restricted-null wild cluster bootstrap-t with Rademacher weights; identical design per draw.
+  null=sm.OLS(y,Z).fit(); fitted=null.fittedvalues; e=null.resid
+  bootrng=np.random.default_rng(20261207)
+  pinv=np.linalg.pinv(X); bread=np.linalg.pinv(X.T@X); n,k=X.shape; G=len(uniq)
+  correction=G/(G-1)*(n-1)/(n-k)
+  def tval(yb):
+   beta=pinv@yb; residual=yb-X@beta
+   score=np.stack([X[idx].T@residual[idx] for idx in indices.values()])
+   se=np.sqrt(max(0.,correction*np.sum((score@bread[-1])**2)))
+   return beta[-1]/se if se>0 else np.nan
+  observed=tval(y); ts=[]
+  for _ in range(4999):
+   v=np.ones(n)
+   for p,sign in zip(uniq,bootrng.choice([-1.,1.],G)): v[indices[p]]=sign
+   ts.append(tval(fitted+e*v))
+  ts=np.asarray(ts); ts=ts[np.isfinite(ts)]
+  wp=float((1+np.sum(np.abs(ts)>=abs(observed)))/(len(ts)+1))
+  print('R9 WILD CLUSTER:',json.dumps({'clusters':G,'draws':len(ts),'t':observed,'p':wp}))
+  # Within-between mixed model using participant centered predictors; no claim of replication.
+  try:
+   mq=primary.copy()
+   vv=['hr_timing10']+cov
+   for v in vv:
+    mq[v+'_b']=mq.groupby('person')[v].transform('mean'); mq[v+'_w']=mq[v]-mq[v+'_b']
+   terms=[v+s for v in vv for s in ('_w','_b') if mq[v+s].std()>1e-10]
+   formula='post_glucose ~ '+' + '.join(terms)+' + C(activity)'
+   mm=smf.mixedlm(formula,mq,groups=mq.person).fit(reml=False,method='powell',maxiter=300,disp=False)
+   print('R9 MIXED CONVERGED:',mm.converged)
+   if mm.converged:
+    l,u=mm.conf_int().loc['hr_timing10_w']
+    results.append(dict(spec='mixed_within_between',outcome='post_glucose',predictor='hr_timing10_w',n=mq.person.nunique(),events=len(mq),coef=mm.params.hr_timing10_w,lo=l,hi=u,p=mm.pvalues.hr_timing10_w))
+  except Exception as e: print('R9 MIXED FAILED:',type(e).__name__,str(e)[:150])
+  # Leave-one-participant-out prediction, all eligible participants (including one-event participants).
+  pq=ad.dropna(subset=['hr_timing10','post_glucose']+cov).reset_index(drop=True)
+  pred={name:np.full(len(pq),np.nan) for name in ['base','timing']}
+  for tr,te in LeaveOneGroupOut().split(pq,groups=pq.person):
+   for name,cols9 in [('base',cov),('timing',cov+['hr_timing10'])]:
+    prep=ColumnTransformer([('numeric',StandardScaler(),cols9),('activity',OneHotEncoder(handle_unknown='ignore'),['activity'])])
+    mdl=make_pipeline(prep,Ridge(alpha=10));mdl.fit(pq.iloc[tr],pq.post_glucose.iloc[tr]);pred[name][te]=mdl.predict(pq.iloc[te])
+  loss=pd.DataFrame({k:np.abs(v-pq.post_glucose.to_numpy()) for k,v in pred.items()});loss['person']=pq.person
+  loss=loss.groupby('person').mean(); delta=(loss.base-loss.timing).to_numpy()
+  b=bootrng.choice(delta,(4000,len(delta)),replace=True).mean(axis=1)
+  print('R9 LOSO:',json.dumps({'people':len(loss),'events':len(pq),'base_mae':float(loss.base.mean()),'timing_mae':float(loss.timing.mean()),'improvement':float(delta.mean()),'ci':np.quantile(b,[.025,.975]).tolist()}))
+ if results:
+  r9=pd.DataFrame(results);r9['holm_all']=multipletests(r9.p.fillna(1),method='holm')[1]
+  r9.to_csv(out/'timing_robustness_r9.csv',index=False);print('R9 MODELS:');print(r9.to_string(index=False))
