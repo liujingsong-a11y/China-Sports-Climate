@@ -29,7 +29,38 @@ def read(p):
 def time(s): return pd.to_datetime(s,errors='coerce',format='mixed')
 def num(s): return pd.to_numeric(s,errors='coerce')
 M=pd.Timedelta(minutes=1)
-rows=[]; audit=[]; history=[]; hist_audit=[]
+rows=[]; audit=[]; history=[]; hist_audit=[]; accrows=[]; accaudit=[]
+import subprocess, hashlib, tempfile
+subprocess.run([sys.executable,'-m','pip','install','h5py','scikit-learn','-q'],check=True)
+import h5py
+manifest={}
+for line in (root/'SHA256SUMS.txt').read_text().splitlines():
+ if line.strip():
+  digest,name=line.split(maxsplit=1); manifest[name.lstrip('*').removeprefix('./')]=digest.lower()
+accfiles={k for k in manifest if k.endswith('_ACC.h5')}
+acc_downloaded=set()
+def load_acc_day(session,day):
+ key=f'{session}/{session}_{day:%Y-%m-%d}_ACC.h5'
+ if key not in accfiles: return None
+ with tempfile.TemporaryDirectory() as tmp:
+  p=Path(tmp)/'acc.h5'
+  subprocess.run(['aws','s3','cp','--no-sign-request','s3://physionet-open/but-cgm/1.0.0/'+key,str(p),'--only-show-errors'],check=True)
+  with p.open('rb') as ff: assert hashlib.file_digest(ff,'sha256').hexdigest()==manifest[key], 'ACC checksum mismatch'
+  acc_downloaded.add(key)
+  with h5py.File(p,'r') as ff:
+   fs=float(np.asarray(ff['sampling_freq']).ravel()[0]); assert fs==100
+   a=np.column_stack([np.asarray(ff['ACC_'+ax]).ravel() for ax in 'XYZ'])
+   assert len(a)==8640000
+  # Five-second blocks, gravity/orientation robust within-block dynamic RMS (native units).
+  a=a.reshape(-1,500,3); good=np.isfinite(a).all(axis=(1,2))
+  a=a[good]; center=a-a.mean(axis=1,keepdims=True)
+  rms=np.sqrt(np.mean(np.sum(center*center,axis=2),axis=1))
+  jerk=np.sqrt(np.mean(np.sum(np.diff(a,axis=1)**2,axis=2),axis=1))*fs
+  norm=np.linalg.norm(a,axis=2).mean(axis=1)
+  # Reject all-zero blocks; NaN padding already rejected.
+  tab=np.full((17280,3),np.nan); tab[good]=np.column_stack([rms,jerk,norm]); tab[tab[:,2]<=0]=np.nan
+  return tab
+
 for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
  s=f.name; person=s[:3]
  try:
@@ -58,6 +89,47 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
     lo=anchor+l*M; hi=anchor+u*M; x=h.iloc[h.index.searchsorted(lo):h.index.searchsorted(hi)]; y=g.iloc[g.index.searchsorted(lo):g.index.searchsorted(hi)]
     vals.append((x.hr.median() if x.rr.sum()>=.7*(u-l)*60000 else np.nan,y.median() if len(y) else np.nan))
    return np.array(vals)
+  acccache={}
+  def acc_event(i,r):
+   st,en=r.st,r.en; dur=(en-st)/M
+   if not 15<=dur<=180 or 'CPET' in str(r.get('Note','')).upper(): return 'duration/CPET'
+   other=a.drop(index=i)
+   if ((other.st<en)&(other.en>st-30*M)).any(): return 'overlap'
+   if ((meal.t>=st)&(meal.t<en)).any(): return 'meal during exercise'
+   pre=g.iloc[g.index.searchsorted(st-30*M):g.index.searchsorted(st)]
+   ex=g.iloc[g.index.searchsorted(st):g.index.searchsorted(en)]
+   if len(pre)<5 or len(ex)<max(3,.75*dur/5): return 'CGM coverage'
+   x=h.iloc[h.index.searchsorted(st):h.index.searchsorted(en)]
+   if not .7<=x.rr.sum()/(dur*60000)<=1.2: return 'HR coverage'
+   prev=meal.loc[(meal.t>=st-180*M)&(meal.t<st)].sort_values('t')
+   if prev.c.isna().any(): return 'missing carbs'
+   typcol=next((k for k in a.columns if k.lower().strip() in ('activity','activity type','activity_type','type','sport','sport type','name','activity name')),None)
+   if typcol is None: return 'activity schema: '+str(list(a.columns))
+   typ=str(r[typcol]).strip().lower()
+   if typ in ('nan','none',''): return 'missing activity type'
+   if 'cpet' in typ: return 'CPET'
+   # Align complete one-minute windows to both signals; require 80% valid ACC blocks per minute.
+   values=[]
+   for k in range(int(dur)):
+    lo=st+k*M; hi=lo+M; day=lo.normalize()
+    if hi>day+pd.Timedelta(days=1): continue
+    if day not in acccache: acccache[day]=load_acc_day(s,day)
+    ar=acccache[day]
+    if ar is None: continue
+    sec=(lo-day).total_seconds(); l=int(np.ceil(sec/5)); u=int(np.floor((sec+60)/5))
+    aa=ar[l:u]; aa=aa[np.isfinite(aa).all(axis=1)]
+    if len(aa)<10: continue
+    hh=h.iloc[h.index.searchsorted(lo):h.index.searchsorted(hi)]
+    if not 42000<=hh.rr.sum()<=72000: continue
+    values.append([np.mean(aa[:,0]),np.mean(aa[:,1]),float(np.median(aa[:,2])),hh.hr.median()])
+   if len(values)<.7*int(dur): return 'paired ACC/HR coverage'
+   v=np.asarray(values); base=float(pre.mean())
+   # Motion variability uses minute-level dynamic acceleration, not a direct measure of work.
+   motion=float(np.mean(v[:,0])); jerk=float(np.mean(v[:,1]))
+   if motion<=0 or jerk<=0: return 'nonpositive motion'
+   rec=dict(person=person,session=s,activity=typ,duration=dur,logmotion=np.log(motion),logjerk=np.log(jerk),motioncv=float(v[:,0].std()/motion),hr=float(v[:,3].mean()),relhr=float(v[:,3].mean()/vt1) if np.isfinite(vt1) else np.nan,base=base,slope=float(np.polyfit((pre.index-st).total_seconds()/60,pre.values,1)[0]),carbs=float(prev.c.sum()) if len(prev) else 0.,meal_gap=float((st-prev.t.iloc[-1])/M) if len(prev) else 180.,clock=st.hour+st.minute/60,glucose=float(ex.mean()),endglucose=float(ex.tail(min(3,len(ex))).mean()),abschange=float(np.abs(ex-base).mean()),coverage=len(values)/int(dur),gravity=float(np.median(v[:,2])))
+   accrows.append(rec)
+   return 'included'
   def history_event(i,r):
    st,en=r.st,r.en; dur=(en-st)/M
    if not 15<=dur<=180 or 'CPET' in str(r.get('Note','')).upper(): return 'duration/CPET'
@@ -140,6 +212,8 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
      rec[f'{label}_continuous_h{hs}_g{gs}']=delta.mean()
    return rec
   for i,r in a.iterrows():
+   try: accaudit.append(acc_event(i,r))
+   except Exception as e: accaudit.append('ACC error: '+type(e).__name__+': '+str(e)[:130])
    try: hist_audit.append(history_event(i,r))
    except Exception as e: hist_audit.append('history parse error: '+type(e).__name__)
    st,en=r.st,r.en; dur=(en-st)/M
@@ -252,3 +326,57 @@ try:
   ff.visititems(inspect)
  print('ACC SCHEMA:',json.dumps(schema)); (out/'acc_schema.json').write_text(json.dumps(schema))
 except Exception as e: print('ACC PROBE FAILED:',type(e).__name__,str(e)[:200])
+
+# ACC/HR/CGM: primary within-person conditional association and held-out-participant prediction.
+ad=pd.DataFrame(accrows)
+print('ACC AUDIT:',json.dumps(pd.Series(accaudit,dtype=str).value_counts().to_dict()))
+print('ACC VERIFIED DAY FILES:',len(acc_downloaded))
+if not ad.empty:
+ print('ACC SAMPLE:',len(ad),'events;',ad.person.nunique(),'people')
+ print('ACC MOTION QC:',ad[['coverage','gravity','logmotion','logjerk']].describe().to_string())
+ print('ACC ACTIVITY COUNTS:',json.dumps(ad.activity.value_counts().to_dict()))
+ ad['sinclock']=np.sin(2*np.pi*ad.clock/24); ad['cosclock']=np.cos(2*np.pi*ad.clock/24)
+ from statsmodels.stats.multitest import multipletests
+ from sklearn.model_selection import LeaveOneGroupOut
+ from sklearn.compose import ColumnTransformer
+ from sklearn.preprocessing import OneHotEncoder,StandardScaler
+ from sklearn.pipeline import make_pipeline
+ from sklearn.linear_model import Ridge
+ # Restrict to activity classes represented in >=3 people; person fixed effects + type.
+ ad=ad[ad.activity.map(ad.groupby('activity').person.nunique())>=3].copy()
+ ar=[]
+ for motion in ('logmotion','logjerk'):
+  for outcome in ('glucose','endglucose','abschange'):
+   for hrvar in ('hr','relhr'):
+    q=ad.dropna(subset=[motion,hrvar,outcome]).copy()
+    q=q[q.groupby('person').person.transform('size')>=2]
+    if q.person.nunique()<15 or len(q)<q.person.nunique()+20: continue
+    q['hr10']=q[hrvar]/10 if hrvar=='hr' else q[hrvar]*10
+    for spec,extra in [('minimal','duration + base + slope'),('adjusted','duration + base + slope + carbs + meal_gap + sinclock + cosclock')]:
+     fit=smf.ols(f'{outcome} ~ hr10 + {motion} + {extra} + C(activity) + C(person)',q).fit(cov_type='cluster',cov_kwds={'groups':q.person},use_t=True)
+     for pred in ('hr10',motion):
+      l,u=fit.conf_int().loc[pred]
+      ar.append(dict(motion=motion,outcome=outcome,hr_metric=hrvar,spec=spec,predictor=pred,people=q.person.nunique(),events=len(q),coef=fit.params[pred],lo=l,hi=u,p=fit.pvalues[pred]))
+ if ar:
+  tab=pd.DataFrame(ar); tab['fdr']=multipletests(tab.p,method='fdr_bh')[1]
+  tab.to_csv(out/'acc_models.csv',index=False); print('ACC MODELS:'); print(tab.to_string(index=False))
+ # LOSO comparison using exactly the same rows and train-only scaling, no subject IDs.
+ features=['duration','base','slope','carbs','meal_gap','sinclock','cosclock','logmotion']
+ q=ad.dropna(subset=features+['hr','glucose']).reset_index(drop=True)
+ if q.person.nunique()>=15:
+  y=q.glucose.to_numpy(); groups=q.person.to_numpy()
+  preds={k:np.full(len(q),np.nan) for k in ('context','motion','heart','combined')}
+  specs={'context':features[:-1],'motion':features,'heart':features[:-1]+['hr'],'combined':features+['hr']}
+  for tr,te in LeaveOneGroupOut().split(q,y,groups):
+   for k,cols in specs.items():
+    prep=ColumnTransformer([('numeric',StandardScaler(),cols),('activity',OneHotEncoder(handle_unknown='ignore'),['activity'])])
+    model=make_pipeline(prep,Ridge(alpha=1.0))
+    model.fit(q.iloc[tr],y[tr]); preds[k][te]=model.predict(q.iloc[te])
+  losses=pd.DataFrame({k:np.abs(v-y) for k,v in preds.items()}); losses['person']=groups
+  loss=losses.groupby('person').mean()
+  print('ACC LOSO participant-weighted MAE:',loss.mean().to_dict())
+  cv=[]
+  for ref in ('context','motion','heart'):
+   delta=(loss[ref]-loss['combined']).to_numpy(); n=len(delta); boot=rng.choice(delta,(4000,n),replace=True).mean(axis=1)
+   cv.append(dict(comparison='combined vs '+ref,n=n,events=len(q),mae_improvement=delta.mean(),lo=np.quantile(boot,.025),hi=np.quantile(boot,.975)))
+  pd.DataFrame(cv).to_csv(out/'acc_loso.csv',index=False); print('ACC LOSO:'); print(pd.DataFrame(cv).to_string(index=False))
