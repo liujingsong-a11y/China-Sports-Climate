@@ -1,0 +1,63 @@
+name: All-sport other-weather specificity audit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/other-weather-specificity-audit.yml'
+permissions:
+  contents: read
+concurrency:
+  group: other-weather-specificity-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      SPORTS_MATCH_YEARS: '2016:2024'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas requests xarray netCDF4 scipy statsmodels patsy linearmodels pyhdfe scikit-learn
+      - name: Validate fixed-effects and restricted wild-cluster bootstrap
+        run: |
+          python -m py_compile analysis/other_weather_specificity_audit.py
+          python analysis/other_weather_specificity_audit.py test
+      - name: Extract four sports and GPS elevation proxies
+        run: timeout --kill-after=30s 75m python analysis/heterogeneity_robustness_audit.py tracks
+      - name: Match precipitation
+        run: timeout --kill-after=30s 65m python analysis/staged_analysis.py prec
+      - name: Match temperature
+        run: timeout --kill-after=30s 45m python analysis/staged_analysis.py tmean
+      - name: Match humidity
+        run: timeout --kill-after=30s 45m python analysis/staged_analysis.py rh
+      - name: Match sunshine duration
+        run: timeout --kill-after=30s 45m python analysis/staged_analysis.py ssd
+      - name: Match wind speed
+        run: timeout --kill-after=30s 45m python analysis/staged_analysis.py wind
+      - name: Estimate rain humidity sunshine wind specificity
+        run: timeout --kill-after=30s 150m python analysis/other_weather_specificity_audit.py run
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: other-weather-specificity-audit
+          path: |
+            other_weather_audit/
+            staged_results/tracks/
+            staged_results/prec/
+            staged_results/tmean/
+            staged_results/rh/
+            staged_results/ssd/
+            staged_results/wind/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Remove private data
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/sports_private"
