@@ -300,6 +300,10 @@ jobs:
               wearok=np.isin(wear,[1,2])&np.isin(flags,clean)&np.isfinite(mv)&(mv>=0)
               sg=(wear==1)&wearok
               snames=['freq','time','signal','total','peak30','wake','mvpa','mvpa_signal','other_signal','spread','weekend','long_time','one_time','complete_short','censored_time','run_count','below_signal']
+              # Bout-level average estimated steps/min, common five-family/seven-stream support.
+              bp_defs=['vote20','vote10','vote40']+['single_'+k for k in alg_names]+['loo_'+k for k in alg_names]
+              bp_fields=['bp_time','bp_signal','bp_outside','bp_wake','bp_original_time','bp_count','bp_mixed_time']+[f'bp_{k}_{c}' for k in bp_defs for c in ['hi','lo','unc']]
+              snames+=bp_fields
               for lab,cut,gap in [('main',19.614,0),('spaced',19.614,30),('lower',15.047,0)]:
                   outm={k:np.full(len(a),np.nan) for k in snames}
                   for h in range(len(a)):
@@ -338,6 +342,40 @@ jobs:
                           outm['spread'][h]=np.abs(pos[:,None]-pos[None,:]).sum()/(len(pos)*(len(pos)-1))
                       assert 2*len(selected)<=outm['time'][h]<=5*len(selected)
                       assert sig<=tot+1e-6
+                      if lab=='spaced':continue
+                      gg=good[h]
+                      if gg.sum()<600 or gg.sum()/g.sum()<0.90:continue
+                      # Retain whole bouts only, never split a bout at an invalid step minute.
+                      gc=np.r_[0,np.cumsum(gg)]
+                      keep=selected[(gc[en[selected]]-gc[st[selected]])==le[selected]]
+                      if le[selected].sum()>0 and le[keep].sum()/le[selected].sum()<0.90:continue
+                      lengths=le[keep]
+                      cs=np.concatenate([np.zeros((5,1)),np.cumsum(np.where(gg[None,:],stack[:,h,:],0),axis=1)],axis=1)
+                      cad=(cs[:,en[keep]]-cs[:,st[keep]])/lengths[None,:]
+                      bsignal=sum(mv[h,l:u].sum() for l,u in zip(st[keep],en[keep]))
+                      btime=lengths.sum()
+                      outm['bp_time'][h]=btime
+                      outm['bp_signal'][h]=bsignal
+                      outm['bp_outside'][h]=mv[h,gg].sum()-bsignal
+                      outm['bp_wake'][h]=gg.sum()
+                      outm['bp_original_time'][h]=le[selected].sum()
+                      outm['bp_count'][h]=len(keep)
+                      # All categories partition the same matched short-bout minutes.
+                      def assign(key,hi,lo):
+                          outm[f'bp_{key}_hi'][h]=lengths[hi].sum()
+                          outm[f'bp_{key}_lo'][h]=lengths[lo].sum()
+                          outm[f'bp_{key}_unc'][h]=lengths[~(hi|lo)].sum()
+                          assert not (hi&lo).any()
+                          assert sum(outm[f'bp_{key}_{c}'][h] for c in ['hi','lo','unc'])==btime
+                      for th in [20,10,40]:
+                          v0=(cad>=th).sum(axis=0)
+                          assign(f'vote{th}',v0>=4,v0<=1)
+                      for k,alg in enumerate(alg_names):
+                          hi=cad[k]>=20
+                          assign('single_'+alg,hi,~hi)
+                          v0=(np.delete(cad,k,axis=0)>=20).sum(axis=0)
+                          assign('loo_'+alg,v0>=3,v0<=1)
+                      outm['bp_mixed_time'][h]=outm['bp_vote20_unc'][h]
                   for k,vv in outm.items():z[f'es_{lab}_{k}']=vv
               rows.append(z[(n>=600)&a.PAXDAYM.between(2,8)])
           day=pd.concat(rows,ignore_index=True)
@@ -355,6 +393,26 @@ jobs:
               avg.loc[count<4,:]=np.nan
               for c in cols:person[c]=avg[c].to_numpy()
               person[pre+'days']=count.to_numpy()
+              # Matched-day metrics must use the same days and denominator, >=4 days.
+              bpcols=[c for c in cols if c.startswith(pre+'bp_')]
+              bu=use[use[pre+'bp_time'].notna()].copy()
+              bc=bu.groupby('SEQN').size().reindex(person.SEQN).fillna(0)
+              ba=bu.groupby('SEQN')[bpcols].mean().reindex(person.SEQN)
+              ba.loc[bc<4,:]=np.nan
+              for c in bpcols:person[c]=ba[c].to_numpy()
+              person[pre+'bp_days']=bc.to_numpy()
+              if lab!='spaced':
+                  h=bu.sort_values(['SEQN','PAXDAYM']).copy()
+                  h['half']=h.groupby('SEQN').cumcount()%2
+                  h=h.groupby(['SEQN','half']).agg(n=(pre+'bp_time','size'),t=(pre+'bp_time','sum'),hi=(pre+'bp_vote20_hi','sum'),lo=(pre+'bp_vote20_lo','sum'),unc=(pre+'bp_vote20_unc','sum')).reset_index()
+                  h=h[(h.n>=2)&(h.t>0)].copy()
+                  for c in ['hi','lo','unc']:
+                      h['share']=h[c]/h.t
+                      hh=h.pivot(index='SEQN',columns='half',values='share').dropna()
+                      if hh.shape[1]==2 and len(hh)>30:
+                          rr=hh[0].corr(hh[1])
+                          erel.append(dict(definition=lab,feature='bp_'+c+'_share',n=len(hh),r=rr,spearman_brown=2*rr/(1+rr) if rr>-1 else np.nan))
+                  print('BOUT_PROFILE_SUPPORT',lab,int((bc>=4).sum()),ba[[pre+'bp_time',pre+'bp_vote20_hi',pre+'bp_vote20_lo',pre+'bp_vote20_unc']].describe().to_json(),flush=True)
               person[pre+'spread_days']=use.groupby('SEQN')[pre+'spread'].count().reindex(person.SEQN).fillna(0).to_numpy()
               person.loc[person[pre+'spread_days']<3,pre+'spread']=np.nan
               person[pre+'intensity']=person[pre+'signal']/person[pre+'time'].replace(0,np.nan)
@@ -959,6 +1017,88 @@ jobs:
             write.table(pp[primary,c("y","model","n_11","n_13","vif_11","vif_13","beta_11","lo_11","hi_11","beta_13","lo_13","hi_13","p_rep","q_rep","robust_p","robust_q")],row.names=FALSE,sep=",",quote=FALSE)
             cat("EXTENDED ALTERNATIVE RESULTS CSV\n")
             write.table(pp[!primary&pp$p_rep<0.05,c("def","y","model","beta_11","beta_13","p_rep")],row.names=FALSE,sep=",",quote=FALSE)
+          }
+          # New exploratory estimand: replace 10 min/day low-estimated-step short bouts with high-estimated-step short bouts.
+          # Match all algorithms on the same observed minutes. Vote disagreement is not a movement type.
+          prof<-list(); pdg<-list()
+          ys2<-c("grip_max","grip_max_effort","MGDCGSZ","ALMI","ALM_BMI","BMXWAIST","WHtR","nonHDL","LBDHDD","logTG","logHOMA","logGlu","logIns","TyG","LBXGH","SBP","DBP","BPXPLS","mobility_limit")
+          algs<-c("actilife","adept","oak","stepcount","verisense")
+          for(def in c("main","lower")){
+            pre<-paste0("es_",def,"_bp_")
+            val<-function(k)d[[paste0(pre,k)]]
+            d$T<-val("time")/10
+            d$J<-val("signal")/ifelse(val("time")>0,val("time"),NA)/10
+            d$O<-log1p(pmax(val("outside"),0))
+            d$W<-val("wake")
+            d$D<-val("days")
+            d$F<-log2(1+val("count"))
+            for(typ in if(def=="main")c("vote20","vote10","vote40",paste0("single_",algs),paste0("loo_",algs)) else "vote20"){
+              d$H<-val(paste0(typ,"_hi"))/10
+              d$L<-val(paste0(typ,"_lo"))/10
+              d$U<-val(paste0(typ,"_unc"))/10
+              stopifnot(all(abs(d$T-d$H-d$L-d$U)<1e-6,na.rm=TRUE))
+              d$Share<-ifelse(d$T>0,10*d$H/d$T,NA)
+              d$UncShare<-ifelse(d$T>0,10*d$U/d$T,NA)
+              adj<-c("ns(RIDAGEYR,df=3)","RIAGENDR","RIDRETH3","INDFMPIR","smoking","alcohol_group","alcohol_adjust","ns(BMXBMI,df=3)","BMXHT","cvd","cancer","diabetes","D","W","J","O")
+              for(y in ys2){
+                wt<-if(y %in% c("logTG","logHOMA","logGlu","logIns","TyG"))"WTFAST4" else "WTMEC4"
+                med<-if(y %in% c("LBDHDD","nonHDL","logTG"))"med" else if(y=="TyG")c("med","dmmed") else if(y %in% c("logHOMA","LBXGH","logGlu","logIns"))"dmmed" else if(y %in% c("SBP","DBP","BPXPLS"))"bpmed" else character()
+                for(yr in c(2011,2013)){
+                  frame<-d[d$cycle==yr&is.finite(d[[wt]])&d[[wt]]>0,]
+                  pop<-!is.na(frame$RIDAGEYR)&frame$RIDAGEYR>=20
+                  if(y %in% c("ALMI","ALM_BMI"))pop<-pop&frame$RIDAGEYR<=59
+                  if(y=="mobility_limit")pop<-pop&frame$RIDAGEYR>=60
+                  des<-svydesign(ids=~SDMVPSU,strata=~SDMVSTRA,weights=as.formula(paste0("~",wt)),nest=TRUE,data=frame)
+                  for(model in if(typ=="vote20"&&def=="main")c("substitute","linear","share","frequency_adjusted","strict_days") else "substitute"){
+                    if(model=="share"){ex<-"Share";nu<-c("ns(T,df=3)","UncShare")}else{ex<-"H";nu<-c(if(model=="linear")"T" else "ns(T,df=3)","U")}
+                    if(startsWith(typ,"single_"))nu<-setdiff(nu,c("U","UncShare"))
+                    if(model=="frequency_adjusted")nu<-c(nu,"F")
+                    f<-reformulate(c(adj,med,nu,ex),response=y)
+                    ok<-pop&frame$T>0&complete.cases(frame[,all.vars(f),drop=FALSE])
+                    if(model=="strict_days")ok<-ok&frame$D>=5
+                    ok[is.na(ok)]<-FALSE
+                    n<-sum(ok)
+                    status<-"ok";vif<-NA_real_
+                    if(n<250||sum(frame$H[ok]>0)<50||sum(frame$L[ok]>0)<50){status<-"support"}else{
+                      tryCatch({
+                        dd<-des[ok,];df<-degf(dd)
+                        if(df<8)stop("insufficient design df")
+                        # Conditional residual variation is a guardrail, not a proof of causal positivity.
+                        aux<-lm(reformulate(c(adj,med,nu),response=ex),data=frame[ok,],weights=frame[[wt]][ok])
+                        vif<-1/(1-summary(aux)$r.squared)
+                        if(!is.finite(vif)||vif>10)stop("collinear")
+                        m<-if(y=="mobility_limit")svyglm(f,dd,family=quasibinomial()) else svyglm(f,dd)
+                        b<-coef(m)[ex];se<-sqrt(vcov(m)[ex,ex])
+                        if(!is.finite(b)||!is.finite(se)||se<=0)stop("invalid coefficient")
+                        prof[[length(prof)+1]]<-data.frame(def,typ,y,yr,model,n,df,vif,beta=unname(b),lo=unname(b-qt(.975,df)*se),hi=unname(b+qt(.975,df)*se),p=unname(2*pt(-abs(b/se),df)),high_mean=weighted.mean(frame$H[ok],frame[[wt]][ok])*10,low_mean=weighted.mean(frame$L[ok],frame[[wt]][ok])*10,unc_mean=weighted.mean(frame$U[ok],frame[[wt]][ok])*10)
+                      },error=function(e)status<<-conditionMessage(e))
+                    }
+                    pdg[[length(pdg)+1]]<-data.frame(def,typ,y,yr,model,n,vif,status)
+                  }
+                }
+              }
+            }
+          }
+          dg<-do.call(rbind,pdg);write.csv(dg,"results/bout_profile_diagnostics.csv",row.names=FALSE)
+          cat("BOUT PROFILE DIAGNOSTICS\n");print(table(dg$model,dg$status))
+          if(length(prof)){
+            a<-do.call(rbind,prof);write.csv(a,"results/bout_profile_coefficients.csv",row.names=FALSE)
+            b<-merge(a[a$yr==2011,],a[a$yr==2013,],by=c("def","typ","y","model"),suffixes=c("_11","_13"))
+            b$p_rep<-ifelse(sign(b$beta_11)==sign(b$beta_13),pmax(b$p_11,b$p_13),1)
+            main<-b$def=="main"&b$typ=="vote20"&b$model=="substitute"
+            b$q_rep<-NA_real_;b$q_rep[main]<-p.adjust(b$p_rep[main],"BH",n=length(ys2))
+            b$robust_p<-NA_real_
+            for(i in which(main)){
+              a0<-b[i,]
+              z<-b[b$y==a0$y & ((b$def=="main"&b$typ%in%paste0("loo_",algs)&b$model=="substitute")|(b$def=="main"&b$typ=="vote20"&b$model=="linear")|(b$def=="lower"&b$typ=="vote20"&b$model=="substitute")),]
+              b$robust_p[i]<-if(nrow(z)==7&&all(sign(z$beta_11)==sign(a0$beta_11))&&all(sign(z$beta_13)==sign(a0$beta_13)))max(c(a0$p_rep,z$p_rep)) else 1
+            }
+            b$robust_q<-NA_real_;b$robust_q[main]<-p.adjust(b$robust_p[main],"BH",n=length(ys2))
+            write.csv(b,"results/bout_profile_replication.csv",row.names=FALSE)
+            cat("BOUT PROFILE MAIN CSV\n")
+            write.table(b[main,c("y","n_11","n_13","vif_11","vif_13","beta_11","lo_11","hi_11","beta_13","lo_13","hi_13","p_rep","q_rep","robust_p","robust_q","high_mean_11","low_mean_11","unc_mean_11")],row.names=FALSE,sep=",",quote=FALSE)
+            cat("BOUT PROFILE SENSITIVITY CSV\n")
+            write.table(b[!main & (b$p_rep<.05 | b$y %in% c("grip_max","MGDCGSZ")),c("def","typ","model","y","beta_11","beta_13","p_rep")],row.names=FALSE,sep=",",quote=FALSE)
           }
           RS
       - uses: actions/upload-artifact@v4
