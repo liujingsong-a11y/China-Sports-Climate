@@ -26,7 +26,8 @@ def save():
         z["q_wild"]=np.nan;z["q_cluster"]=np.nan
         # Within each prespecified specification, outcome combined; families
         # distinguish single slopes, omnibus, pairwise and nonlinear tests.
-        for _,idx in z.groupby(["spec","family"]).groups.items():
+        z["adjustment_scope"]=z.spec.str.extract(r"^(matched_[^_]+(?:_elevation)?)_")[0].fillna(z.spec)
+        for _,idx in z.groupby(["adjustment_scope","family"]).groups.items():
             for p,q in [("p","q_cluster"),("p_wild","q_wild")]:
                 if p in z:
                     ii=z.loc[idx,p].dropna().index
@@ -176,7 +177,7 @@ def run():
     for c in sorted(q.city.unique()):
         t=q[q.city.ne(c)]
         linear(t,"leave_archive_"+c,t.city,B=0)
-    (OUT/"README.txt").write_text("Four sports, two outcomes, temperature effects per +5C; five jointly adjusted weather covariates. All models estimate associations conditional on observed uploaded tracks. Restricted wild-cluster bootstrap 9999 draws except LOCO. BH adjustment within spec and test family across both outcomes, no selective pooling across models. Pairwise coefficient ratios are not differences in duration levels. Common support p>=.05 for all four sport probabilities; generalized overlap weights are descriptive, not causal. Piecewise-linear knots chosen at pooled terciles within common central 1st–99th percentile overlap, local +5C contrasts restricted to observed support; no optimized temperature claim. Matched comparisons average log outcomes by sport and exact weather/location/date stratum; pairwise samples may differ. GPS altitude is a selected-route proxy. All estimates are internal exploratory robustness checks; no external validation. No private track coordinates or dates exported.")
+    (OUT/"README.txt").write_text("Four sports, two outcomes, temperature effects per +5C; five jointly adjusted weather covariates. All models estimate associations conditional on observed uploaded tracks. Restricted wild-cluster bootstrap 9999 draws except LOCO. BH adjustment within spec (matched analyses pooled over all six pairwise contrasts at each matching scale) and test family across both outcomes, no selective pooling across models. Pairwise coefficient ratios are not differences in duration levels. Common support p>=.05 for all four sport probabilities; generalized overlap weights are descriptive, not causal. Piecewise-linear knots chosen at pooled terciles within common central 1st–99th percentile overlap, local +5C contrasts restricted to observed support; no optimized temperature claim. Matched comparisons average log outcomes by sport and exact weather/location/date stratum; pairwise samples may differ. GPS altitude is a selected-route proxy. All estimates are internal exploratory robustness checks; no external validation. No private track coordinates or dates exported.")
     save()
 
 def selftest():
