@@ -128,6 +128,12 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
    motion=float(np.mean(v[:,0])); jerk=float(np.mean(v[:,1]))
    if motion<=0 or jerk<=0: return 'nonpositive motion'
    rec=dict(person=person,session=s,activity=typ,duration=dur,logmotion=np.log(motion),logjerk=np.log(jerk),motioncv=float(v[:,0].std()/motion),hr=float(v[:,3].mean()),relhr=float(v[:,3].mean()/vt1) if np.isfinite(vt1) else np.nan,base=base,slope=float(np.polyfit((pre.index-st).total_seconds()/60,pre.values,1)[0]),carbs=float(prev.c.sum()) if len(prev) else 0.,meal_gap=float((st-prev.t.iloc[-1])/M) if len(prev) else 180.,clock=st.hour+st.minute/60,glucose=float(ex.mean()),endglucose=float(ex.tail(min(3,len(ex))).mean()),abschange=float(np.abs(ex-base).mean()),coverage=len(values)/int(dur),gravity=float(np.median(v[:,2])))
+   # Baseline-independent within-exercise variation, for sensitivity to mathematical coupling.
+   rec['glucose_sd']=float(ex.std(ddof=1))
+   intervals=np.diff(ex.index.asi8)/60e9; diffs=np.diff(ex.to_numpy())
+   valid=(intervals>=4)&(intervals<=6)
+   rec['glucose_masd']=float(np.mean(np.abs(diffs[valid]))) if valid.sum()>=3 else np.nan
+   rec['base_sd']=float(pre.std(ddof=1))
    accrows.append(rec)
    return 'included'
   def history_event(i,r):
@@ -380,3 +386,147 @@ if not ad.empty:
    delta=(loss[ref]-loss['combined']).to_numpy(); n=len(delta); boot=rng.choice(delta,(4000,n),replace=True).mean(axis=1)
    cv.append(dict(comparison='combined vs '+ref,n=n,events=len(q),mae_improvement=delta.mean(),lo=np.quantile(boot,.025),hi=np.quantile(boot,.975)))
   pd.DataFrame(cv).to_csv(out/'acc_loso.csv',index=False); print('ACC LOSO:'); print(pd.DataFrame(cv).to_string(index=False))
+
+# Round 6: targeted robustness of the previously observed opposing coefficients.
+# Same dataset, exploratory follow-up, not independent confirmation.
+if not ad.empty:
+ from scipy.stats import t as tdist
+ from statsmodels.stats.multitest import multipletests
+ from threadpoolctl import threadpool_limits
+ import statsmodels.api as sm
+ from patsy import dmatrices
+ from sklearn.model_selection import LeaveOneGroupOut
+ from sklearn.compose import ColumnTransformer
+ from sklearn.preprocessing import StandardScaler, OneHotEncoder
+ from sklearn.pipeline import make_pipeline
+ from sklearn.linear_model import Ridge
+ limits=threadpool_limits(limits=1)
+ covars='duration + base + slope + carbs + meal_gap + sinclock + cosclock'
+ full=ad.dropna(subset=['hr','logmotion','logjerk','abschange','base_sd','duration','base','slope','carbs','meal_gap','sinclock','cosclock']).copy()
+ full=full[full.groupby('person').person.transform('size')>=2].copy()
+ if full.person.nunique()>=15:
+  scales={}
+  for col in ('hr','logmotion','logjerk'):
+   scales[col]=float((full[col]-full.groupby('person')[col].transform('mean')).std(ddof=1))
+   full['z_'+col]=(full[col]-full[col].mean())/scales[col]
+  full['person_activity']=full.person.astype(str)+'|'+full.activity.astype(str)
+  print('ROBUST SCALE:',json.dumps(scales))
+  rob=[]
+  def estimate(data,label,outcome='abschange',motion='z_logmotion',fe='C(person) + C(activity)',extra='',weights=False):
+   q=data.dropna(subset=[outcome,motion,'z_hr']).copy()
+   group='person_activity' if 'C(person_activity)' in fe else 'person'
+   q=q[q.groupby(group)[group].transform('size')>=2].copy()
+   if q.person.nunique()<10 or len(q)<q[group].nunique()+12: return None
+   formula=f'{outcome} ~ z_hr + {motion} + {covars} + {fe}'+extra
+   if weights:
+    mod=smf.wls(formula,q,weights=1/q.groupby('person').person.transform('size'))
+   else: mod=smf.ols(formula,q)
+   fit=mod.fit(cov_type='cluster',cov_kwds={'groups':q.person},use_t=True)
+   for name in ('z_hr',motion):
+    lo,hi=fit.conf_int().loc[name]
+    rob.append(dict(spec=label,outcome=outcome,predictor=name,n=q.person.nunique(),events=len(q),coef=fit.params[name],lo=lo,hi=hi,p=fit.pvalues[name]))
+   contrast=np.zeros(len(fit.params)); contrast[list(fit.params.index).index('z_hr')]=1; contrast[list(fit.params.index).index(motion)]=-1
+   tt=fit.t_test(contrast)
+   lo,hi=tt.conf_int().ravel()
+   rob.append(dict(spec=label,outcome=outcome,predictor='hr_minus_motion',n=q.person.nunique(),events=len(q),coef=float(np.ravel(tt.effect)[0]),lo=lo,hi=hi,p=float(np.ravel(tt.pvalue)[0])))
+   return q,fit
+  primary=estimate(full,'primary_RMS')
+  estimate(full,'Jerk_substitute',motion='z_logjerk')
+  estimate(full,'equal_participant_weight',weights=True)
+  estimate(full,'same_person_same_activity',fe='C(person_activity)')
+  estimate(full[full.activity.isin(['walking','running'])],'walking_running')
+  estimate(full[~full.activity.str.contains('cycling|biking',case=False,regex=True)],'exclude_cycling')
+  estimate(full[full.activity=='walking'],'walking_only')
+  estimate(full[full.activity=='running'],'running_only')
+  estimate(full,'adjust_baseline_variability',extra=' + base_sd')
+  trim=full.copy()
+  l,u=trim.abschange.quantile([.025,.975]); trim['abschange']=trim.abschange.clip(l,u)
+  estimate(trim,'winsorized_outcome')
+  estimate(full,'baseline_independent_SD',outcome='glucose_sd')
+  estimate(full,'baseline_independent_successive_difference',outcome='glucose_masd')
+  # Independent-of-glucose heart-rate expectation model, fitted on other participants.
+  hrfeatures=['logmotion','duration','sinclock','cosclock']
+  preds=np.full(len(full),np.nan); q=full.reset_index(drop=True)
+  for tr,te in LeaveOneGroupOut().split(q,groups=q.person):
+   pp=ColumnTransformer([('numeric',StandardScaler(),hrfeatures),('activity',OneHotEncoder(handle_unknown='ignore'),['activity'])])
+   mdl=make_pipeline(pp,Ridge(alpha=1))
+   mdl.fit(q.iloc[tr],q.hr.iloc[tr]); preds[te]=mdl.predict(q.iloc[te])
+  q['hrres10']=(q.hr-preds)/10
+  print('HR RESIDUAL LOSO MAE:',float(np.mean(np.abs(q.hr-preds))))
+  rr=smf.ols('abschange ~ hrres10 + z_logmotion + '+covars+' + C(person) + C(activity)',q).fit(cov_type='cluster',cov_kwds={'groups':q.person},use_t=True)
+  l,u=rr.conf_int().loc['hrres10']
+  rob.append(dict(spec='held_out_HR_residual',outcome='abschange',predictor='hrres10',n=q.person.nunique(),events=len(q),coef=rr.params.hrres10,lo=l,hi=u,p=rr.pvalues.hrres10))
+  # Leave-one-person sensitivity using fixed original scales; no p-value selection.
+  loo=[]
+  if primary:
+   for person in full.person.unique():
+    sub=full[full.person!=person]
+    mm=smf.ols('abschange ~ z_hr + z_logmotion + '+covars+' + C(person) + C(activity)',sub).fit()
+    loo.append([mm.params.z_hr,mm.params.z_logmotion,mm.params.z_hr-mm.params.z_logmotion])
+  if loo:
+   arr=np.array(loo); print('ROBUST LEAVE ONE PERSON OUT:',json.dumps({'min':arr.min(axis=0).tolist(),'max':arr.max(axis=0).tolist(),'positive_hr':float((arr[:,0]>0).mean()),'negative_motion':float((arr[:,1]<0).mean()),'positive_contrast':float((arr[:,2]>0).mean())}))
+  # Mixed-effects model with person-mean covariates (within/between decomposition).
+  try:
+   mx=full.copy()
+   cols=['z_hr','z_logmotion','duration','base','slope','carbs','meal_gap','sinclock','cosclock']
+   for v in cols:
+    mx[v+'_b']=mx.groupby('person')[v].transform('mean')
+    mx[v+'_w']=mx[v]-mx[v+'_b']
+   mixed_formula='abschange ~ '+' + '.join([v+s for v in cols for s in ('_w','_b')])+' + C(activity)'
+   mm=smf.mixedlm(mixed_formula,mx,groups=mx.person).fit(reml=False,method='powell',maxiter=300,disp=False)
+   print('ROBUST MIXED CONVERGED:',mm.converged)
+   if mm.converged:
+    for p in ('z_hr_w','z_logmotion_w'):
+     l,u=mm.conf_int().loc[p]
+     rob.append(dict(spec='mixed_within_between',outcome='abschange',predictor=p,n=mx.person.nunique(),events=len(mx),coef=mm.params[p],lo=l,hi=u,p=mm.pvalues[p]))
+  except Exception as e: print('ROBUST MIXED FAILED:',type(e).__name__,str(e)[:150])
+  # Huber M-estimation with participant cluster bootstrap, resampling intact participant blocks.
+  try:
+   formula='abschange ~ z_hr + z_logmotion + '+covars+' + C(person) + C(activity)'
+   yy,xx=dmatrices(formula,full,return_type='dataframe')
+   groups=full.loc[xx.index,'person'].to_numpy()
+   # Full-data Huber IRLS, then bootstrap with duplicated participant frequency weights.
+   hub=sm.RLM(yy.to_numpy().ravel(),xx.to_numpy(),M=sm.robust.norms.HuberT()).fit(maxiter=60)
+   ix=[xx.columns.get_loc('z_hr'),xx.columns.get_loc('z_logmotion')]
+   boots=[]; ps=np.unique(groups); lookup={p:np.flatnonzero(groups==p) for p in ps}
+   rrng=np.random.default_rng(20261207)
+   for _ in range(600):
+    ids=np.concatenate([lookup[p] for p in rrng.choice(ps,len(ps),replace=True)])
+    # Exclude absent dummy columns, retain intercept; rank-deficiency handled via pinv.
+    z=xx.to_numpy()[ids]; target=yy.to_numpy().ravel()[ids]
+    keep=np.any(z!=0,axis=0); keep[ix]=True
+    try:
+     fit=sm.RLM(target,z[:,keep],M=sm.robust.norms.HuberT()).fit(maxiter=40)
+     coef=np.zeros(z.shape[1]);coef[keep]=fit.params
+     if np.isfinite(coef[ix]).all(): boots.append(coef[ix])
+    except Exception: continue
+   if len(boots)>=500:
+    b=np.array(boots)
+    for j,p in enumerate(('z_hr','z_logmotion')):
+     l,u=np.quantile(b[:,j],[.025,.975])
+     rob.append(dict(spec='Huber_cluster_bootstrap',outcome='abschange',predictor=p,n=len(ps),events=len(full),coef=hub.params[ix[j]],lo=l,hi=u,p=np.nan))
+    print('ROBUST HUBER BOOTSTRAPS:',len(boots))
+   else: print('ROBUST HUBER INSUFFICIENT BOOTSTRAPS:',len(boots))
+  except Exception as e: print('ROBUST HUBER FAILED:',type(e).__name__,str(e)[:150])
+  if rob:
+   rt=pd.DataFrame(rob);rt['p_holm_all']=np.nan
+   valid=rt.p.notna(); rt.loc[valid,'p_holm_all']=multipletests(rt.loc[valid,'p'],method='holm')[1]
+   rt['p_holm_primary']=np.nan; pri=(rt.spec=='primary_RMS')&rt.p.notna()
+   if pri.any(): rt.loc[pri,'p_holm_primary']=multipletests(rt.loc[pri,'p'],method='holm')[1]
+   rt.to_csv(out/'targeted_robustness.csv',index=False); print('TARGETED ROBUSTNESS:');print(rt.to_string(index=False))
+  # Held-out participant prediction for the candidate outcome itself.
+  y=q.abschange.to_numpy(); features=['duration','base','slope','carbs','meal_gap','sinclock','cosclock']
+  specs={'context':features,'motion':features+['logmotion'],'heart':features+['hr'],'combined':features+['hr','logmotion']}
+  pp={k:np.full(len(q),np.nan) for k in specs}
+  for tr,te in LeaveOneGroupOut().split(q,groups=q.person):
+   for name,cols in specs.items():
+    prep=ColumnTransformer([('numeric',StandardScaler(),cols),('activity',OneHotEncoder(handle_unknown='ignore'),['activity'])])
+    mdl=make_pipeline(prep,Ridge(alpha=1))
+    mdl.fit(q.iloc[tr],y[tr]); pp[name][te]=mdl.predict(q.iloc[te])
+  loss=pd.DataFrame({k:np.abs(v-y) for k,v in pp.items()}); loss['person']=q.person
+  loss=loss.groupby('person').mean(); print('TARGET OUTCOME LOSO MAE:',loss.mean().to_dict())
+  cv=[]
+  for ref in ('context','motion','heart'):
+   delta=(loss[ref]-loss['combined']).to_numpy(); n=len(delta); boot=rng.choice(delta,(4000,n),replace=True).mean(axis=1)
+   cv.append(dict(comparison='combined vs '+ref,n=n,events=len(q),mae_improvement=delta.mean(),lo=np.quantile(boot,.025),hi=np.quantile(boot,.975)))
+  pd.DataFrame(cv).to_csv(out/'target_outcome_loso.csv',index=False); print('TARGET OUTCOME LOSO:'); print(pd.DataFrame(cv).to_string(index=False))
