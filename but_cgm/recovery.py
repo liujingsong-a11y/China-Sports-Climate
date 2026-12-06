@@ -58,7 +58,36 @@ def load_acc_day(session,day):
   jerk=np.sqrt(np.mean(np.sum(np.diff(a,axis=1)**2,axis=2),axis=1))*fs
   norm=np.linalg.norm(a,axis=2).mean(axis=1)
   # Reject all-zero blocks; NaN padding already rejected.
-  tab=np.full((17280,3),np.nan); tab[good]=np.column_stack([rms,jerk,norm]); tab[tab[:,2]<=0]=np.nan
+  # Spectral locomotor proxies, not validated step counts. Gravity projection is estimated
+  # independently in each 5-second block. Sum spectral energy across nearby bins.
+  tab=np.full((17280,9),np.nan); tab[good,:3]=np.column_stack([rms,jerk,norm])
+  freq=np.fft.rfftfreq(500,1/fs); band=np.flatnonzero((freq>=.4)&(freq<=8)); stepband=np.flatnonzero((freq>=.8)&(freq<=4))
+  window=np.hanning(500); spec=np.full((len(a),6),np.nan)
+  for k in range(0,len(a),256):
+   zz=a[k:k+256]; cc=center[k:k+256]; gm=zz.mean(axis=1); gmnorm=np.linalg.norm(gm,axis=1)
+   vertical=np.sum(cc*(gm/np.maximum(gmnorm[:,None],1e-6))[:,None,:],axis=2)
+   mag=np.linalg.norm(zz,axis=2); mag=mag-mag.mean(axis=1,keepdims=True)
+   pv=np.abs(np.fft.rfft(vertical*window,axis=1))**2
+   pm=np.abs(np.fft.rfft(mag*window,axis=1))**2
+   ix=np.arange(len(zz)); pk=stepband[np.argmax(pv[:,stepband],axis=1)]
+   mk=stepband[np.argmax(pm[:,stepband],axis=1)]
+   den=pv[:,band].sum(axis=1); frac=np.divide(pv[ix,pk-1]+pv[ix,pk]+pv[ix,pk+1],den,out=np.full(len(zz),np.nan),where=den>0)
+   prob=pv[:,band]/np.maximum(den[:,None],1e-20)
+   entropy=-np.sum(prob*np.log(np.maximum(prob,1e-20)),axis=1)/np.log(len(band))
+   left=np.log(np.maximum(pv[ix,pk-1],1e-20)); mid=np.log(np.maximum(pv[ix,pk],1e-20)); right=np.log(np.maximum(pv[ix,pk+1],1e-20)); denom=left-2*mid+right
+   off=np.clip(np.divide(.5*(left-right),denom,out=np.zeros(len(zz)),where=np.abs(denom)>1e-10),-.5,.5)
+   dom=(freq[pk]+off*fs/500)*60
+   lag=np.rint(fs/(dom/60)).astype(int)
+   ac=np.full(len(zz),np.nan)
+   for l in np.unique(lag):
+    jj=np.flatnonzero(lag==l); v1=vertical[jj,:-l]; v2=vertical[jj,l:]
+    normprod=np.sqrt(np.sum(v1*v1,axis=1)*np.sum(v2*v2,axis=1))
+    ac[jj]=np.divide(np.sum(v1*v2,axis=1),normprod,out=np.full(len(jj),np.nan),where=normprod>0)
+   ok=(den>0)&(gmnorm>0)&np.isfinite(frac)&(rms[k:k+len(zz)]>0)
+   agreement=np.abs(freq[pk]-freq[mk])<=.4
+   confident=ok&(frac>=.35)&agreement
+   spec[k:k+len(zz)]=np.column_stack([np.where(confident,dom,np.nan),np.where(ok,frac,np.nan),np.where(ok,entropy,np.nan),np.where(ok,ac,np.nan),np.where(ok,dom,np.nan),np.where(ok,confident.astype(float),np.nan)])
+  tab[good,3:]=spec; tab[tab[:,2]<=0]=np.nan
   return tab
 
 for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
@@ -109,7 +138,7 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
    if typ in ('nan','none',''): return 'missing activity type'
    if 'cpet' in typ: return 'CPET'
    # Align complete one-minute windows to both signals; require 80% valid ACC blocks per minute.
-   values=[]
+   values=[]; rhythm=[]
    for k in range(int(dur)):
     lo=st+k*M; hi=lo+M; day=lo.normalize()
     if hi>day+pd.Timedelta(days=1): continue
@@ -117,11 +146,12 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
     ar=acccache[day]
     if ar is None: continue
     sec=(lo-day).total_seconds(); l=int(np.ceil(sec/5)); u=int(np.floor((sec+60)/5))
-    aa=ar[l:u]; aa=aa[np.isfinite(aa).all(axis=1)]
+    aa=ar[l:u]; aa=aa[np.isfinite(aa[:,:3]).all(axis=1)]
     if len(aa)<10: continue
     hh=h.iloc[h.index.searchsorted(lo):h.index.searchsorted(hi)]
     if not 42000<=hh.rr.sum()<=72000: continue
     values.append([np.mean(aa[:,0]),np.mean(aa[:,1]),float(np.median(aa[:,2])),hh.hr.median()])
+    if typ in ('walking','running'): rhythm.extend(aa[:,3:].tolist())
    if len(values)<.7*int(dur): return 'paired ACC/HR coverage'
    v=np.asarray(values); base=float(pre.mean())
    # Motion variability uses minute-level dynamic acceleration, not a direct measure of work.
@@ -134,6 +164,16 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
    valid=(intervals>=4)&(intervals<=6)
    rec['glucose_masd']=float(np.mean(np.abs(diffs[valid]))) if valid.sum()>=3 else np.nan
    rec['base_sd']=float(pre.std(ddof=1))
+   if rhythm:
+    ry=np.asarray(rhythm)
+    valid=np.isfinite(ry[:,5]); goodfreq=np.isfinite(ry[:,0])
+    rec['rhythm_blocks']=len(ry); rec['rhythm_coverage']=float(goodfreq.mean())
+    rec['spectral_concentration']=float(np.nanmedian(ry[:,1]))
+    rec['spectral_entropy']=float(np.nanmedian(ry[:,2]))
+    rec['periodicity']=float(np.nanmedian(ry[:,3]))
+    rec['dominant_frequency_all']=float(np.nanmedian(ry[:,4]))
+    rec['dominant_frequency']=float(np.nanmedian(ry[:,0])) if goodfreq.mean()>=.5 else np.nan
+    rec['frequency_cv']=float(np.nanstd(ry[:,0])/np.nanmean(ry[:,0])) if goodfreq.mean()>=.5 else np.nan
    accrows.append(rec)
    return 'included'
   def history_event(i,r):
@@ -530,3 +570,93 @@ if not ad.empty:
    delta=(loss[ref]-loss['combined']).to_numpy(); n=len(delta); boot=rng.choice(delta,(4000,n),replace=True).mean(axis=1)
    cv.append(dict(comparison='combined vs '+ref,n=n,events=len(q),mae_improvement=delta.mean(),lo=np.quantile(boot,.025),hi=np.quantile(boot,.975)))
   pd.DataFrame(cv).to_csv(out/'target_outcome_loso.csv',index=False); print('TARGET OUTCOME LOSO:'); print(pd.DataFrame(cv).to_string(index=False))
+
+# Round 7: gait rhythmicity as a candidate incremental correlate, not a validated cadence measure.
+# All tests are exploratory on the previously analyzed cohort; no independent replication.
+if not ad.empty and 'spectral_concentration' in ad:
+ gait=ad[ad.activity.isin(['walking','running'])].copy()
+ gait['person_activity']=gait.person.astype(str)+'|'+gait.activity
+ gait['run']=(gait.activity=='running').astype(int)
+ gait['hr10']=gait.hr/10
+ gait['freq10']=gait.dominant_frequency/10
+ gait['freqall10']=gait.dominant_frequency_all/10
+ gait['conc10']=gait.spectral_concentration*10
+ gait['entropy10']=gait.spectral_entropy*10
+ gait['period10']=gait.periodicity*10
+ gait['freqcv10']=gait.frequency_cv*10
+ gait['motioncv10']=gait.motioncv*10
+ gvars=['freq10','conc10','entropy10','period10','freqcv10','freqall10','motioncv10']
+ print('RHYTHM QC:')
+ print(gait.groupby('activity').agg(events=('person','size'),people=('person','nunique'),freq_eligible=('freq10','count'),coverage_median=('rhythm_coverage','median'),frequency_median=('dominant_frequency','median'),all_frequency_median=('dominant_frequency_all','median'),concentration_median=('spectral_concentration','median'),entropy_median=('spectral_entropy','median'),periodicity_median=('periodicity','median')).to_string())
+ print('RHYTHM CORRELATIONS:'); print(gait[['freq10','conc10','entropy10','period10','freqcv10','logmotion','hr10']].corr(method='spearman').to_string())
+ gresults=[]
+ gcontext='duration + base + slope + base_sd + carbs + meal_gap + sinclock + cosclock'
+ def fit_rhythm(data,label,feature,outcome,fe,extra='',equal=False):
+  q=data.dropna(subset=[feature,outcome,'hr10','logmotion','duration','base','slope','base_sd','carbs','meal_gap','sinclock','cosclock']).copy()
+  group='person_activity' if 'C(person_activity)' in fe else 'person'
+  q=q[q.groupby(group)[group].transform('size')>=2].copy()
+  if q.person.nunique()<12 or len(q)<q[group].nunique()+15: return
+  formula=f'{outcome} ~ {feature} + hr10 + logmotion + {gcontext} + {fe}'+extra
+  if equal:
+   mod=smf.wls(formula,q,weights=1/q.groupby('person').person.transform('size'))
+  else: mod=smf.ols(formula,q)
+  fit=mod.fit(cov_type='cluster',cov_kwds={'groups':q.person},use_t=True)
+  for p in [feature]+([feature+':run'] if feature+':run' in fit.params else []):
+   l,u=fit.conf_int().loc[p]
+   gresults.append(dict(spec=label,feature=feature,outcome=outcome,predictor=p,n=q.person.nunique(),events=len(q),coef=fit.params[p],lo=l,hi=u,p=fit.pvalues[p]))
+  return q,fit
+ for feature in gvars:
+  for outcome in ('abschange','glucose_sd','glucose_masd'):
+   fit_rhythm(gait,'same_person_same_activity',feature,outcome,'C(person_activity)')
+ for feature in ('freq10','conc10','period10'):
+  fit_rhythm(gait,'person_FE',feature,'abschange','C(person) + C(activity)')
+  fit_rhythm(gait,'equal_weight',feature,'abschange','C(person_activity)',equal=True)
+  fit_rhythm(gait[gait.activity=='walking'],'walking_only',feature,'abschange','C(person)')
+  fit_rhythm(gait[gait.activity=='running'],'running_only',feature,'abschange','C(person)')
+  fit_rhythm(gait,'activity_interaction',feature,'abschange','C(person_activity)',extra=f' + {feature}:run + hr10:run + logmotion:run')
+ # Direct formal test of the original RMS walking/running contrast.
+ iq=gait.dropna(subset=['abschange','logmotion','hr10','base_sd']).copy()
+ iq=iq[iq.groupby('person_activity').person.transform('size')>=2]
+ if iq.person.nunique()>=12 and len(iq)>iq.person_activity.nunique()+15:
+  it=smf.ols('abschange ~ logmotion + logmotion:run + hr10 + hr10:run + '+gcontext+' + C(person_activity)',iq).fit(cov_type='cluster',cov_kwds={'groups':iq.person},use_t=True)
+  for p in ('logmotion:run','hr10:run'):
+   l,u=it.conf_int().loc[p]
+   gresults.append(dict(spec='RMS_activity_interaction',feature='logmotion',outcome='abschange',predictor=p,n=iq.person.nunique(),events=len(iq),coef=it.params[p],lo=l,hi=u,p=it.pvalues[p]))
+ # Mixed-effects sensitivity with within-person/activity centered motion and cardiac covariates.
+ for feature in ('freq10','conc10','period10'):
+  try:
+   mq=gait.dropna(subset=[feature,'abschange','hr10','logmotion','duration','base','slope','base_sd','carbs','meal_gap','sinclock','cosclock']).copy()
+   mq=mq[mq.groupby('person_activity').person.transform('size')>=2]
+   if mq.person.nunique()<12: continue
+   vlist=[feature,'hr10','logmotion','duration','base','slope','base_sd','carbs','meal_gap','sinclock','cosclock']
+   for vv in vlist:
+    mq[vv+'_b']=mq.groupby('person_activity')[vv].transform('mean')
+    mq[vv+'_w']=mq[vv]-mq[vv+'_b']
+   mf='abschange ~ '+' + '.join(vv+suffix for vv in vlist for suffix in ('_w','_b'))+' + C(activity)'
+   mm=smf.mixedlm(mf,mq,groups=mq.person).fit(reml=False,method='powell',maxiter=250,disp=False)
+   print('RHYTHM MIXED CONVERGED:',feature,mm.converged)
+   if mm.converged:
+    p=feature+'_w';l,u=mm.conf_int().loc[p]
+    gresults.append(dict(spec='mixed_within_between',feature=feature,outcome='abschange',predictor=p,n=mq.person.nunique(),events=len(mq),coef=mm.params[p],lo=l,hi=u,p=mm.pvalues[p]))
+  except Exception as e: print('RHYTHM MIXED FAILED:',feature,type(e).__name__,str(e)[:120])
+ if gresults:
+  gt=pd.DataFrame(gresults);gt['p_holm_all']=multipletests(gt.p.fillna(1),method='holm')[1];gt['p_fdr_all']=multipletests(gt.p.fillna(1),method='fdr_bh')[1]
+  gt.to_csv(out/'rhythm_models.csv',index=False);print('RHYTHM MODELS:');print(gt.to_string(index=False))
+ # Out-of-participant prediction with same eligible rows for all models.
+ gf=['duration','base','slope','base_sd','carbs','meal_gap','sinclock','cosclock','hr10','logmotion']
+ gextra=['freq10','conc10','period10']
+ pq=gait.dropna(subset=gf+gextra+['abschange']).reset_index(drop=True)
+ if pq.person.nunique()>=15:
+  yp=pq.abschange.to_numpy(); pp={k:np.full(len(pq),np.nan) for k in ('context','cardiac_motion','rhythm')}
+  for tr,te in LeaveOneGroupOut().split(pq,groups=pq.person):
+   for name,cols in [('context',gf[:-2]),('cardiac_motion',gf),('rhythm',gf+gextra)]:
+    prep=ColumnTransformer([('numeric',StandardScaler(),cols),('activity',OneHotEncoder(handle_unknown='ignore'),['activity'])])
+    mdl=make_pipeline(prep,Ridge(alpha=1));mdl.fit(pq.iloc[tr],yp[tr]);pp[name][te]=mdl.predict(pq.iloc[te])
+  losses=pd.DataFrame({k:np.abs(v-yp) for k,v in pp.items()});losses['person']=pq.person
+  losses=losses.groupby('person').mean()
+  print('RHYTHM LOSO MAE:',losses.mean().to_dict(),'n=',len(losses),'events=',len(pq))
+  gr=[]
+  for ref in ('context','cardiac_motion'):
+   delta=(losses[ref]-losses.rhythm).to_numpy();nn=len(delta);boot=rng.choice(delta,(4000,nn),replace=True).mean(axis=1)
+   gr.append(dict(comparison='rhythm vs '+ref,n=nn,events=len(pq),mae_improvement=delta.mean(),lo=np.quantile(boot,.025),hi=np.quantile(boot,.975)))
+  pd.DataFrame(gr).to_csv(out/'rhythm_loso.csv',index=False);print('RHYTHM LOSO:');print(pd.DataFrame(gr).to_string(index=False))
