@@ -329,7 +329,7 @@ jobs:
                       if len(selected)>=2:
                           mids=(st[selected]+en[selected]-1)//2
                           pos=np.cumsum(g)[mids]/g.sum()
-                          outm['spread'][h]=2*np.abs(pos[:,None]-pos[None,:]).sum()/(len(pos)*(len(pos)-1))
+                          outm['spread'][h]=np.abs(pos[:,None]-pos[None,:]).sum()/(len(pos)*(len(pos)-1))
                       assert 2*len(selected)<=outm['time'][h]<=5*len(selected)
                       assert sig<=tot+1e-6
                   for k,vv in outm.items():z[f'es_{lab}_{k}']=vv
@@ -667,6 +667,7 @@ jobs:
           prior+= [c for c in p.columns if c.startswith(('loo_cv_','loo_min_'))]
           keep=list(dict.fromkeys(keep+phys+prior+[c for c in p.columns if c.startswith('es_')]))
           ff=full[['SEQN','cycle','SDMVSTRA','SDMVPSU','WTMEC4','WTFAST4']].merge(p[keep],on=['SEQN','cycle'],how='left',validate='one_to_one')
+          ff=ff.merge(full[['SEQN','cycle','RIDAGEYR','RIAGENDR']].rename(columns={'RIDAGEYR':'target_age','RIAGENDR':'target_sex'}),on=['SEQN','cycle'],how='left',validate='one_to_one')
           ff.to_csv('data/mortality_analysis.csv',index=False)
           print('MORTALITY_AUDIT',json.dumps({'n':len(p),'eligible':int((p.eligible==1).sum()),'events':int(((p.eligible==1)&(p.died==1)).sum()),'ratio_features':main,'zero_high_fraction':float((p.consensus_60_hi==0).mean())}),flush=True)
           PY
@@ -765,7 +766,7 @@ jobs:
           print("SENSITIVITY TOP");print(head(z[!primary,][order(z$p_rep[!primary]),c("def","model","y","cohort","term","n_11","n_13","beta_11","beta_13","p_rep")],30),row.names=FALSE)
           if(length(errors)){e<-do.call(rbind,errors);write.csv(e,"results/errors.csv",row.names=FALSE);print(head(e,20),row.names=FALSE)}
           # Post-hoc robustness audit; original discovery FDR remains unchanged.
-          audit<-list();support<-list();fail<-list()
+          audit<-list();support<-list();fail<-list();calibration<-list()
           add<-function(row) audit[[length(audit)+1]]<<-row
           for(def in c("main","spaced","lower")){
             pre<-paste0("es_",def,"_")
@@ -789,7 +790,7 @@ jobs:
                 pop<-!is.na(frame$RIDAGEYR)&frame$RIDAGEYR>=20
                 if(y %in% c("ALMI","ALM_BMI"))pop<-pop&frame$RIDAGEYR<=59
                 des<-svydesign(ids=~SDMVPSU,strata=~SDMVSTRA,weights=as.formula(paste0("~",wt)),nest=TRUE,data=frame)
-                for(model in c("fixed_dose","total_only","fixed_dose_5days","fixed_dose_weekend","fixed_dose_no_disease","fixed_dose_long","spread","fixed_dose_sex_f","fixed_dose_sex_m","fixed_dose_20_59","fixed_dose_60plus")){
+                for(model in c("fixed_dose","total_only","fixed_dose_5days","fixed_dose_weekend","fixed_dose_no_disease","fixed_dose_long","fixed_dose_calibrated","spread","fixed_dose_sex_f","fixed_dose_sex_m","fixed_dose_20_59","fixed_dose_60plus")){
                   if(def!="main" && !model %in% c("fixed_dose","spread"))next
                   if(!y %in% c("grip_max","grip_max_effort","MGDCGSZ") && !model %in% c("fixed_dose","total_only","spread"))next
                   terms<-c("F","T","J","O");term<-"F"
@@ -801,7 +802,7 @@ jobs:
                   ok<-pop&frame$positive&complete.cases(frame[,vars,drop=FALSE])
                   if(model=="fixed_dose_5days")ok<-ok&frame$D>=5
                   if(model=="fixed_dose_weekend")ok<-ok&frame$WE>0&frame$WE<1
-                  if(model=="fixed_dose_no_disease")ok<-ok&frame$cvd==0&frame$cancer==0&frame$diabetes==0
+                  if(model=="fixed_dose_no_disease")ok<-ok&frame$cvd=="no"&frame$cancer=="no"&frame$diabetes=="no"
                   if(model=="fixed_dose_sex_f")ok<-ok&frame$RIAGENDR=="2"
                   if(model=="fixed_dose_sex_m")ok<-ok&frame$RIAGENDR=="1"
                   if(model=="fixed_dose_20_59")ok<-ok&frame$RIDAGEYR<60
@@ -823,6 +824,22 @@ jobs:
                     vif<-1/(1-summary(aux)$r.squared)
                     support[[length(support)+1]]<-data.frame(def,y,yr,model,n,df,vif,reason=ifelse(vif>10,"high VIF","ok"))
                     if(!is.finite(vif)||vif>10)next
+                    if(model=="fixed_dose_calibrated"){
+                      group<-interaction(cut(frame$target_age,c(19,39,59,Inf)),frame$target_sex,drop=TRUE)
+                      target<-!is.na(group)&frame$target_age>=20
+                      target[is.na(target)]<-FALSE
+                      tsum<-tapply(frame[[wt]][target],group[target],sum)
+                      osum<-tapply(frame[[wt]][ok],group[ok],sum)
+                      ct<-table(group[ok])
+                      if(any(is.na(osum[names(tsum)]))||any(ct[names(tsum)]<30,na.rm=TRUE))stop("insufficient calibration cell support")
+                      factors<-tsum/osum
+                      frame$Wcal<-frame[[wt]]
+                      frame$Wcal[ok]<-frame[[wt]][ok]*as.numeric(factors[as.character(group[ok])])
+                      if(any(!is.finite(frame$Wcal[ok])))stop("invalid calibration weights")
+                      calibration[[length(calibration)+1]]<-data.frame(def,y,yr,min_factor=min(factors,na.rm=TRUE),max_factor=max(factors,na.rm=TRUE),effective_n=sum(frame$Wcal[ok])^2/sum(frame$Wcal[ok]^2))
+                      dc<-svydesign(ids=~SDMVPSU,strata=~SDMVSTRA,weights=~Wcal,nest=TRUE,data=frame)
+                      dd<-dc[ok,]
+                    }
                     m<-svyglm(f,dd)
                     b<-coef(m)[term];se<-sqrt(vcov(m)[term,term])
                     if(!is.finite(b)||!is.finite(se)||se<=0)stop("invalid coefficient")
@@ -833,6 +850,7 @@ jobs:
             }
           }
           if(length(support))write.csv(do.call(rbind,support),"results/snack_audit_support.csv",row.names=FALSE)
+          if(length(calibration))write.csv(do.call(rbind,calibration),"results/snack_calibration.csv",row.names=FALSE)
           if(length(fail))write.csv(do.call(rbind,fail),"results/snack_audit_errors.csv",row.names=FALSE)
           if(length(audit)){
             aa<-do.call(rbind,audit)
@@ -841,9 +859,9 @@ jobs:
             zz$p_rep<-ifelse(sign(zz$beta_11)==sign(zz$beta_13),pmax(zz$p_11,zz$p_13),1)
             zz$q_rep<-NA_real_
             primary<-zz$def=="main"&zz$model=="fixed_dose"
-            zz$q_rep[primary]<-p.adjust(zz$p_rep[primary],"BH",n=17)
+            zz$q_rep[primary]<-p.adjust(zz$p_rep[primary],"BH",n=16)
             spread<-zz$def=="main"&zz$model=="spread"
-            zz$q_rep[spread]<-p.adjust(zz$p_rep[spread],"BH",n=17)
+            zz$q_rep[spread]<-p.adjust(zz$p_rep[spread],"BH",n=16)
             write.csv(zz,"results/snack_audit_replication.csv",row.names=FALSE)
             print("FIXED DOSE AUDIT (POST HOC)");print(zz[primary|spread|zz$y=="grip_max",c("def","y","model","term","n_11","n_13","vif_11","vif_13","beta_11","lo_11","hi_11","beta_13","lo_13","hi_13","p_rep","q_rep")],row.names=FALSE)
           }
