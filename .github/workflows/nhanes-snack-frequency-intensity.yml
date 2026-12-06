@@ -299,7 +299,7 @@ jobs:
               # 15.047 is a lower movement threshold, not MVPA; use only as sensitivity.
               wearok=np.isin(wear,[1,2])&np.isin(flags,clean)&np.isfinite(mv)&(mv>=0)
               sg=(wear==1)&wearok
-              snames=['freq','time','signal','total','peak30','wake','mvpa','mvpa_signal','other_signal','spread','weekend','long_time']
+              snames=['freq','time','signal','total','peak30','wake','mvpa','mvpa_signal','other_signal','spread','weekend','long_time','one_time','complete_short','censored_time','run_count','below_signal']
               for lab,cut,gap in [('main',19.614,0),('spaced',19.614,30),('lower',15.047,0)]:
                   outm={k:np.full(len(a),np.nan) for k in snames}
                   for h in range(len(a)):
@@ -326,6 +326,12 @@ jobs:
                       outm['mvpa'][h]=act.sum();outm['mvpa_signal'][h]=mv[h,act].sum();outm['other_signal'][h]=tot-sig
                       outm['weekend'][h]=float(a.PAXDAYWM.iloc[h] in (1,7))
                       outm['long_time'][h]=le[complete&(le>5)].sum()
+                      outm['one_time'][h]=le[complete&(le==1)].sum()
+                      outm['complete_short'][h]=le[complete&(le>=2)&(le<=5)].sum()
+                      outm['censored_time'][h]=le[~complete].sum()
+                      outm['run_count'][h]=complete.sum()
+                      outm['below_signal'][h]=mv[h,g&~act].sum()
+                      assert outm['one_time'][h]+outm['complete_short'][h]+outm['long_time'][h]+outm['censored_time'][h]==outm['mvpa'][h]
                       if len(selected)>=2:
                           mids=(st[selected]+en[selected]-1)//2
                           pos=np.cumsum(g)[mids]/g.sum()
@@ -864,6 +870,95 @@ jobs:
             zz$q_rep[spread]<-p.adjust(zz$p_rep[spread],"BH",n=16)
             write.csv(zz,"results/snack_audit_replication.csv",row.names=FALSE)
             print("FIXED DOSE AUDIT (POST HOC)");print(zz[primary|spread|zz$y=="grip_max",c("def","y","model","term","n_11","n_13","vif_11","vif_13","beta_11","lo_11","hi_11","beta_13","lo_13","hi_13","p_rep","q_rep")],row.names=FALSE)
+          }
+          # Additional exploratory cross-cycle scan: clearly separated estimands.
+          # No claim of preregistration; do not select favorable definitions after inspecting results.
+          screen<-list();diag<-list()
+          d$WHtR<-d$BMXWAIST/d$BMXHT
+          ys<-c("grip_max","grip_max_effort","MGDCGSZ","ALMI","ALM_BMI","BMXWAIST","WHtR","nonHDL","LBDHDD","logTG","logHOMA","logGlu","logIns","TyG","LBXGH","SBP","DBP","BPXPLS")
+          for(def in c("main","lower")){
+            pre<-paste0("es_",def,"_")
+            getv<-function(k)d[[paste0(pre,k)]]
+            d$F<-log2(1+getv("freq"))
+            d$Vol<-log1p(getv("total"))
+            d$W<-getv("wake");d$D<-getv("days");d$WE<-getv("weekend")
+            d$A<-(getv("mvpa")-getv("censored_time"))/10
+            d$Short<-getv("complete_short")/10
+            d$Single<-getv("one_time")/10
+            d$Censored<-getv("censored_time")/10
+            d$Below<-log1p(getv("below_signal"))
+            d$ActI<-getv("mvpa_signal")/ifelse(getv("mvpa")>0,getv("mvpa"),NA)/10
+            d$Frag<-ifelse(d$A>0,log2(1+getv("run_count")/(d$A/6)),NA)
+            d$ShortFrac<-ifelse(d$A>0,d$Short/d$A,NA)
+            d$ShortFrac<-10*d$ShortFrac
+            adj<-c("ns(RIDAGEYR,df=3)","RIAGENDR","RIDRETH3","INDFMPIR","smoking","alcohol_group","alcohol_adjust","ns(BMXBMI,df=3)","BMXHT","cvd","cancer","diabetes","D","W","WE")
+            for(y in ys){
+              wt<-if(y %in% c("logTG","logHOMA","logGlu","logIns","TyG"))"WTFAST4" else "WTMEC4"
+              med<-if(y %in% c("LBDHDD","nonHDL","logTG"))"med" else if(y=="TyG")c("med","dmmed") else if(y %in% c("logHOMA","LBXGH","logGlu","logIns"))"dmmed" else if(y %in% c("SBP","DBP","BPXPLS"))"bpmed" else character()
+              adjy<-adj
+              # Waist models adjusted for BMI estimate central adiposity at fixed BMI.
+              for(yr in c(2011,2013)){
+                frame<-d[d$cycle==yr & is.finite(d[[wt]]) & d[[wt]]>0,]
+                pop<-!is.na(frame$RIDAGEYR)&frame$RIDAGEYR>=20
+                if(y %in% c("ALMI","ALM_BMI"))pop<-pop&frame$RIDAGEYR<=59
+                des<-svydesign(ids=~SDMVPSU,strata=~SDMVSTRA,weights=as.formula(paste0("~",wt)),nest=TRUE,data=frame)
+                for(model in c("frequency_volume","frequency_spline","short_for_long","short_for_long_linear","fragmentation","fragmentation_linear","short_share")){
+                  if(model=="frequency_volume"){ex<-"F";nu<-"Vol"}
+                  if(model=="frequency_spline"){ex<-"F";nu<-"ns(Vol,df=3)"}
+                  if(model=="short_for_long"){ex<-"Short";nu<-c("Single","ns(A,df=3)","Censored","Below","ActI")}
+                  if(model=="short_for_long_linear"){ex<-"Short";nu<-c("Single","A","Censored","Below","ActI")}
+                  if(model=="fragmentation"){ex<-"Frag";nu<-c("ns(A,df=3)","Censored","Below","ActI")}
+                  if(model=="fragmentation_linear"){ex<-"Frag";nu<-c("A","Censored","Below","ActI")}
+                  if(model=="short_share"){ex<-"ShortFrac";nu<-c("ns(A,df=3)","Censored","Below","ActI")}
+                  f<-reformulate(c(adjy,med,nu,ex),response=y)
+                  ok<-pop&complete.cases(frame[,all.vars(f),drop=FALSE])
+                  ok[is.na(ok)]<-FALSE
+                  n<-sum(ok)
+                  if(n<250){diag[[length(diag)+1]]<-data.frame(def,y,yr,model,n,vif=NA,status="insufficient n");next}
+                  tryCatch({
+                    dd<-des[ok,];df<-degf(dd)
+                    if(df<8)stop("insufficient design df")
+                    af<-reformulate(c(adjy,med,nu),response=ex)
+                    aux<-lm(af,data=frame[ok,],weights=frame[[wt]][ok])
+                    vif<-1/(1-summary(aux)$r.squared)
+                    if(!is.finite(vif)||vif>10){diag[[length(diag)+1]]<-data.frame(def,y,yr,model,n,vif,status="collinear");next}
+                    m<-svyglm(f,dd)
+                    b<-coef(m)[ex];se<-sqrt(vcov(m)[ex,ex])
+                    if(!is.finite(b)||!is.finite(se)||se<=0)stop("invalid coefficient")
+                    screen[[length(screen)+1]]<-data.frame(def,y,yr,model,ex,n,df,vif,beta=unname(b),lo=unname(b-qt(.975,df)*se),hi=unname(b+qt(.975,df)*se),p=unname(2*pt(-abs(b/se),df)))
+                    diag[[length(diag)+1]]<-data.frame(def,y,yr,model,n,vif,status="ok")
+                  },error=function(e)diag[[length(diag)+1]]<<-data.frame(def,y,yr,model,n,vif=NA,status=conditionMessage(e)))
+                }
+              }
+            }
+          }
+          ddg<-do.call(rbind,diag)
+          write.csv(ddg,"results/snack_extended_diagnostics.csv",row.names=FALSE)
+          print("EXTENDED DIAGNOSTIC COUNTS");print(with(ddg,table(model,status)))
+          if(length(screen)){
+            ee<-do.call(rbind,screen)
+            write.csv(ee,"results/snack_extended_coefficients.csv",row.names=FALSE)
+            pp<-merge(ee[ee$yr==2011,],ee[ee$yr==2013,],by=c("def","y","model","ex"),suffixes=c("_11","_13"))
+            pp$p_rep<-ifelse(sign(pp$beta_11)==sign(pp$beta_13),pmax(pp$p_11,pp$p_13),1)
+            primary<-pp$def=="main"&pp$model %in% c("frequency_volume","short_for_long","fragmentation","short_share")
+            pp$q_rep<-NA_real_
+            pp$q_rep[primary]<-p.adjust(pp$p_rep[primary],"BH",n=length(ys)*4)
+            # Primary associations must also replicate with alternative threshold and model form.
+            alt<-c(frequency_volume="frequency_spline",short_for_long="short_for_long_linear",fragmentation="fragmentation_linear",short_share="short_share")
+            pp$robust_p<-NA_real_
+            for(i in which(primary)){
+              a<-pp[i,];b<-pp[pp$y==a$y&((pp$def=="lower"&pp$model==a$model)|(pp$def=="main"&pp$model==alt[[a$model]])),]
+              expected<-if(a$model=="short_share")2 else 2
+              if(nrow(b)>=expected&&all(sign(b$beta_11)==sign(a$beta_11))&&all(sign(b$beta_13)==sign(a$beta_13)))pp$robust_p[i]<-max(c(a$p_rep,b$p_rep))
+              else pp$robust_p[i]<-1
+            }
+            pp$robust_q<-NA_real_
+            pp$robust_q[primary]<-p.adjust(pp$robust_p[primary],"BH",n=length(ys)*4)
+            write.csv(pp,"results/snack_extended_replication.csv",row.names=FALSE)
+            cat("EXTENDED PRIMARY RESULTS CSV\n")
+            write.table(pp[primary,c("y","model","n_11","n_13","vif_11","vif_13","beta_11","lo_11","hi_11","beta_13","lo_13","hi_13","p_rep","q_rep","robust_p","robust_q")],row.names=FALSE,sep=",",quote=FALSE)
+            cat("EXTENDED ALTERNATIVE RESULTS CSV\n")
+            write.table(pp[!primary&pp$p_rep<0.05,c("def","y","model","beta_11","beta_13","p_rep")],row.names=FALSE,sep=",",quote=FALSE)
           }
           RS
       - uses: actions/upload-artifact@v4
