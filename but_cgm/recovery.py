@@ -206,6 +206,18 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
     # Negative control: glucose before exposure; do not adjust for the same outcome.
     pre2=g.iloc[g.index.searchsorted(st-60*M):g.index.searchsorted(st-30*M)]
     if len(pre2)>=5: rec['pre_control']=float(pre2.mean())
+   # R10 selection audit and alternate timing proxy; no individual records exported.
+   if 'hr_timing10' in rec:
+    meal_excluded=bool(((meal.t>=en)&(meal.t<en+45*M)).any())
+    activity_excluded=bool(((other.st<en+45*M)&(other.en>en)).any())
+    rec['recovery_context_excluded']=meal_excluded or activity_excluded
+    rec['selection_reason']='meal_and_activity' if meal_excluded and activity_excluded else ('meal' if meal_excluded else ('activity' if activity_excluded else ('included' if 'post_glucose' in rec else 'CGM_coverage')))
+    # Fit HR slope over normalized elapsed time with a contemporaneous motion control.
+    if np.std(lm)>1e-6:
+     xnorm=pos/max(int(dur)-1,1)
+     mx=np.column_stack([np.ones(len(lm)),xnorm,lm])
+     if np.linalg.matrix_rank(mx)==3:
+      rec['hr_motion_slope10']=float(np.linalg.lstsq(mx,v[:,3],rcond=None)[0][1]/10)
    accrows.append(rec)
    return 'included'
   def history_event(i,r):
@@ -839,3 +851,95 @@ if not ad.empty and 'hr_timing10' in ad and 'post_glucose' in ad:
  if results:
   r9=pd.DataFrame(results);r9['holm_all']=multipletests(r9.p.fillna(1),method='holm')[1]
   r9.to_csv(out/'timing_robustness_r9.csv',index=False);print('R9 MODELS:');print(r9.to_string(index=False))
+
+# Round 10: finalize prespecified targeted falsification/sensitivity checks.
+# All rounds used the same data; no retrospective claim of confirmatory preregistration.
+if not ad.empty and 'hr_timing10' in ad and 'post_glucose' in ad and 'fit9' in globals():
+ from sklearn.linear_model import LogisticRegression
+ from sklearn.model_selection import LeaveOneGroupOut
+ from statsmodels.stats.multitest import multipletests
+ results=[]
+ # Analyze differences between mutually exclusive time windows on identical events.
+ # The contrast regression directly tests differences between coefficients, not p-value differences.
+ wins=['post_0_15','post_15_30','post_30_45']
+ if all(c in primary for c in wins):
+  common=primary.dropna(subset=wins).copy()
+  common=common[common.groupby('person').person.transform('size')>=2]
+  print('R10 COMMON WINDOW:',len(common),common.person.nunique())
+  for c in wins: fit9(common,'common_'+c,outcome=c)
+  common['middle_minus_early']=common.post_15_30-common.post_0_15
+  common['middle_minus_late']=common.post_15_30-common.post_30_45
+  fit9(common,'contrast_middle_vs_early',outcome='middle_minus_early')
+  fit9(common,'contrast_middle_vs_late',outcome='middle_minus_late')
+ # Test same-person, same-activity association without fitting unrelated subgroup interactions.
+ same=fit9(primary,'same_activity_full',group='person_activity')
+ def wild10(ret,label,seed):
+  if ret is None:return
+  q,X,Z,y,w,groups,model=ret
+  if not np.allclose(w,1):return
+  uniq=np.unique(groups);ix=[np.flatnonzero(groups==p) for p in uniq]
+  null=sm.OLS(y,Z).fit(); e=null.resid; f=null.fittedvalues
+  pinv=np.linalg.pinv(X); bread=np.linalg.pinv(X.T@X); n,k=X.shape;G=len(ix)
+  correction=G/(G-1)*(n-1)/(n-k)
+  def tval(yb):
+   b=pinv@yb; r=yb-X@b
+   scores=np.stack([X[j].T@r[j] for j in ix])
+   se=np.sqrt(max(0.,correction*np.sum((scores@bread[-1])**2)))
+   return b[-1]/se if se>0 else np.nan
+  rng10=np.random.default_rng(seed);obs=tval(y); draws=[]
+  for _ in range(4999):
+   sign=np.ones(n)
+   for j,ss in zip(ix,rng10.choice([-1.,1.],G)):sign[j]=ss
+   draws.append(tval(f+e*sign))
+  d=np.asarray(draws);d=d[np.isfinite(d)]
+  print('R10 WILD:',label,json.dumps({'clusters':G,'t':obs,'p':float((1+(np.abs(d)>=abs(obs)).sum())/(len(d)+1)),'draws':len(d)}))
+ wild10(same,'same_activity',202612071)
+ if same is not None:
+  q,X,Z,y,w,groups,model=same
+  vals=[]
+  for person in np.unique(groups):
+   ok=groups!=person
+   vals.append(float(np.linalg.lstsq(X[ok],y[ok],rcond=None)[0][-1]))
+  print('R10 SAME ACTIVITY LOO:',json.dumps({'min':min(vals),'max':max(vals),'positive_fraction':float(np.mean(np.asarray(vals)>0))}))
+ fit9(primary,'slope_motion_adjusted',x='hr_motion_slope10',cs=[v for v in cov if v!='motion_timing'])
+ fit9(primary,'HR_residual_with_activity_FE',x='hr_resid_timing10',group='person_activity')
+ # Separate context restriction from missing CGM; inverse-observation weighting only addresses
+ # measured predictors of CGM completeness among meal/exercise-free recovery events.
+ eligible=ad[ad.hr_timing10.notna()].copy()
+ print('R10 SELECTION REASONS:',json.dumps(eligible.selection_reason.value_counts().to_dict()))
+ print('R10 SELECTION PEOPLE:',json.dumps(eligible.groupby('selection_reason').person.nunique().to_dict()))
+ basevars=['hr_timing10','motion_timing','hr_sd','hr10','logmotion','duration','base','slope','base_sd','carbs','meal_gap','sinclock','cosclock']
+ qq=eligible.dropna(subset=basevars).copy()
+ qq['observed']=qq.post_glucose.notna().astype(int)
+ for c in basevars:
+  a0=qq.loc[qq.observed==0,c];a1=qq.loc[qq.observed==1,c]
+  denom=np.sqrt((a0.var()+a1.var())/2)
+  if np.isfinite(denom) and denom>0:print('R10 SELECTION SMD:',c,float((a1.mean()-a0.mean())/denom))
+ free=qq[qq.recovery_context_excluded==False].copy().reset_index(drop=True)
+ print('R10 CONTEXT ELIGIBLE:',len(free),free.person.nunique(),'observed',int(free.observed.sum()))
+ if free.observed.nunique()==2 and free.observed.value_counts().min()>=10:
+  prob=np.full(len(free),np.nan)
+  for tr,te in LeaveOneGroupOut().split(free,groups=free.person):
+   if free.observed.iloc[tr].nunique()<2:continue
+   prep=ColumnTransformer([('numeric',StandardScaler(),basevars),('activity',OneHotEncoder(handle_unknown='ignore'),['activity'])])
+   mdl=make_pipeline(prep,LogisticRegression(C=.1,max_iter=1000))
+   mdl.fit(free.iloc[tr],free.observed.iloc[tr]);prob[te]=mdl.predict_proba(free.iloc[te])[:,1]
+  free['ipw']=free.observed.mean()/np.clip(prob,.1,.99)
+  q=free[free.observed==1].dropna(subset=['ipw','late_glucose']).copy()
+  q=q[q.groupby('person').person.transform('size')>=2]
+  if q.person.nunique()>=12:
+   yy,xx=dmatrices('post_glucose ~ hr_timing10 + '+' + '.join(cov)+' + C(person) + C(activity)',q,return_type='dataframe')
+   ww=q.loc[xx.index,'ipw']; model=sm.WLS(yy,xx,weights=ww).fit(cov_type='cluster',cov_kwds={'groups':q.loc[xx.index,'person']},use_t=True)
+   l,u=model.conf_int().loc['hr_timing10']
+   ess=float(ww.sum()**2/(ww**2).sum())
+   print('R10 IPW DIAGNOSTICS:',json.dumps({'ess_events':ess,'max_weight':float(ww.max()),'min_weight':float(ww.min())}))
+   results.append(dict(spec='IPW_observation_sensitivity',outcome='post_glucose',predictor='hr_timing10',n=q.person.nunique(),events=len(q),coef=model.params.hr_timing10,lo=l,hi=u,p=model.pvalues.hr_timing10))
+ else: print('R10 IPW NOT ESTIMABLE: insufficient incomplete CGM events in context-eligible sample')
+ if results:
+  r10=pd.DataFrame(results)
+  # One family of direct time contrasts; separate nominal estimates for other diagnostics.
+  r10['holm_time_contrasts']=np.nan
+  idx=r10.spec.str.startswith('contrast_')
+  if idx.any():r10.loc[idx,'holm_time_contrasts']=multipletests(r10.loc[idx,'p'],method='holm')[1]
+  r10.to_csv(out/'timing_final_r10.csv',index=False)
+  print('R10 MODELS:');print(r10.to_string(index=False))
