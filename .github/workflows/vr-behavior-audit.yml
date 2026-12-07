@@ -8,20 +8,27 @@ permissions:
 jobs:
   analysis:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - run: pip install numpy pandas scipy statsmodels requests openpyxl
       - name: Retrieve and analyze behavior
         run: |
           mkdir results
           python - <<'PY'
-          import requests,json,re,pathlib,collections,io,concurrent.futures
+          import requests,json,re,pathlib,collections,io,concurrent.futures,time
+          from requests.adapters import HTTPAdapter
+          from urllib3.util.retry import Retry
           import numpy as np,pandas as pd,statsmodels.formula.api as smf
           from statsmodels.stats.multitest import multipletests
           session=requests.Session()
+          retry=Retry(total=5,backoff_factor=4,status_forcelist=[429,500,502,503,504],allowed_methods=['GET'],respect_retry_after_header=True)
+          session.mount('https://',HTTPAdapter(max_retries=retry))
+          def get(u,timeout):
+              time.sleep(1.5)
+              r=session.get(u,timeout=timeout);r.raise_for_status();return r
           def listing(u):
               while u:
-                  r=session.get(u,timeout=30);r.raise_for_status();j=r.json()
+                  r=get(u,30);j=r.json()
                   yield from j['data'];u=j.get('links',{}).get('next')
           def related(x):
               v=x.get('relationships',{}).get('files',{}).get('links',{}).get('related')
@@ -43,10 +50,10 @@ jobs:
           print('INVENTORY',len(files),'unvisited',len(q),collections.Counter(pathlib.Path(x['name']).suffix.lower() for x in files))
           def retrieve(x):
               try:
-                  r=requests.get(x['url'],timeout=45);r.raise_for_status();return x,r.content
+                  r=get(x['url'],45);return x,r.content
               except Exception as e: print('DOWNLOAD_ERROR',x['path'],str(e));return x,b''
           selected=[x for x in files if x['url'] and (x['path'].startswith('/source_behavior_data/') and pathlib.Path(x['name']).suffix.lower() in ['.txt','.csv','.tsv'] or x['path'].startswith('/derived_data/behavior_cleaned/') and x['name'].lower().endswith('.xlsx') or x['name']=='channel_region_mapping.csv')]
-          with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool: downloaded=list(pool.map(retrieve,selected))
+          downloaded=[retrieve(x) for x in sorted(selected,key=lambda x: not x['name'].endswith('.xlsx'))]
           for x,raw in downloaded:
               if not raw:continue
               if x['name'].endswith('.xlsx'):
@@ -54,7 +61,7 @@ jobs:
                   print('WORKBOOK',x['path'],book.sheet_names)
                   for sheet in book.sheet_names:
                       d=pd.read_excel(book,sheet_name=sheet,header=None)
-                      print('SHEET',sheet,d.shape,'headers',d.head(3).fillna('').astype(str).to_numpy().tolist()[:3])
+                      print('SHEET',sheet,d.shape,'headers',d.head(1).fillna('').astype(str).to_numpy().tolist())
               if x['name']=='channel_region_mapping.csv':
                   print('CHANNEL_MAP',raw.decode('utf-8-sig',errors='replace')[:5000])
           trials=[]; audit=[]; examples=[]
@@ -88,7 +95,7 @@ jobs:
               ok=bool(gr and sub and ses and len(candidates)==1)
               audit.append(dict(path=p,counts=str(counts),group=gr,subject=sub.group(1) if sub else None,session=ses,usable=ok))
               if len(examples)<5:
-                  examples.append((p,counts,list(parsed[0][3].keys()) if parsed else [],txt[:300] if not parsed else ''))
+                  examples.append((p,counts,list(parsed[0][3].keys()) if parsed else [],''))
               if not ok:continue
               a=[v for v in parsed if v[0]==candidates[0]]
               for i,(_,rt,acc,d) in enumerate(a):
