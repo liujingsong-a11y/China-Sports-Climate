@@ -1,0 +1,132 @@
+name: VR behavior stability
+on:
+  push:
+    paths: ['.github/workflows/vr-behavior-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  analysis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - run: pip install numpy pandas scipy statsmodels requests openpyxl
+      - name: Retrieve and analyze behavior
+        run: |
+          mkdir results
+          python - <<'PY'
+          import requests,json,re,pathlib,collections,io,concurrent.futures
+          import numpy as np,pandas as pd,statsmodels.formula.api as smf
+          from statsmodels.stats.multitest import multipletests
+          session=requests.Session()
+          def listing(u):
+              while u:
+                  r=session.get(u,timeout=30);r.raise_for_status();j=r.json()
+                  yield from j['data'];u=j.get('links',{}).get('next')
+          def related(x):
+              v=x.get('relationships',{}).get('files',{}).get('links',{}).get('related')
+              return v.get('href') if isinstance(v,dict) else v
+          root=list(listing('https://api.osf.io/v2/nodes/dhqb3/files/'))
+          q=[related(x) for x in root if related(x)]
+          files=[];seen=set()
+          while q and len(seen)<450:
+              u=q.pop(0)
+              if u in seen:continue
+              seen.add(u)
+              for x in listing(u):
+                  a=x['attributes'];p=a.get('materialized_path') or ''
+                  if a.get('kind')=='folder':
+                      if p.startswith(('/source_behavior_data/','/derived_data/behavior_cleaned/','/materials/channel_region_mapping.csv/')) or p=='/derived_data/' or p=='/materials/':
+                          if related(x):q.append(related(x))
+                  else:files.append(dict(path=p,name=a.get('name'),url=x.get('links',{}).get('download')))
+          pathlib.Path('results/inventory.json').write_text(json.dumps(files,indent=2))
+          print('INVENTORY',len(files),'unvisited',len(q),collections.Counter(pathlib.Path(x['name']).suffix.lower() for x in files))
+          def retrieve(x):
+              try:
+                  r=requests.get(x['url'],timeout=45);r.raise_for_status();return x,r.content
+              except Exception as e: print('DOWNLOAD_ERROR',x['path'],str(e));return x,b''
+          selected=[x for x in files if x['url'] and (x['path'].startswith('/source_behavior_data/') and pathlib.Path(x['name']).suffix.lower() in ['.txt','.csv','.tsv'] or x['path'].startswith('/derived_data/behavior_cleaned/') and x['name'].lower().endswith('.xlsx') or x['name']=='channel_region_mapping.csv')]
+          with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool: downloaded=list(pool.map(retrieve,selected))
+          for x,raw in downloaded:
+              if not raw:continue
+              if x['name'].endswith('.xlsx'):
+                  book=pd.ExcelFile(io.BytesIO(raw))
+                  print('WORKBOOK',x['path'],book.sheet_names)
+                  for sheet in book.sheet_names:
+                      d=pd.read_excel(book,sheet_name=sheet,header=None)
+                      print('SHEET',sheet,d.shape,'headers',d.head(3).fillna('').astype(str).to_numpy().tolist()[:3])
+              if x['name']=='channel_region_mapping.csv':
+                  print('CHANNEL_MAP',raw.decode('utf-8-sig',errors='replace')[:5000])
+          trials=[]; audit=[]; examples=[]
+          for x,raw in downloaded:
+              if not raw or not x['path'].startswith('/source_behavior_data/'):continue
+              p=x['path']; name=x['name']
+              txt=None
+              for enc in (['utf-16','utf-8-sig','gb18030'] if raw.startswith((b'\xff\xfe',b'\xfe\xff')) or b'\x00' in raw[:100] else ['utf-8-sig','gb18030','utf-16']):
+                  try: txt=raw.decode(enc);break
+                  except UnicodeError:pass
+              if txt is None:continue
+              frames=re.findall(r'\*+\s*LogFrame Start\s*\*+(.*?)\*+\s*LogFrame End\s*\*+',txt,re.S|re.I)
+              parsed=[]
+              for block in frames:
+                  d=dict(re.findall(r'^\s*([^:\r\n]+):\s*([^\r\n]*)',block,re.M))
+                  for k,v in d.items():
+                      if not k.lower().endswith('.rt'):continue
+                      prefix=k[:-3];acc=d.get(prefix+'.ACC')
+                      if acc not in ['0','1']:continue
+                      try: rt=float(v)
+                      except ValueError:continue
+                      # Accept actual response fields only; omit instructions or practice via exact 32-trial count below.
+                      parsed.append((prefix,rt,int(acc),d))
+              counts=collections.Counter(a[0] for a in parsed)
+              candidates=[k for k,n in counts.items() if n==32]
+              gr='vr' if 'VR Cycling Group' in p else 'traditional' if 'Traditional Cycling Group' in p else 'control' if 'Control Group' in p else None
+              sub=re.search(r'(?:^|/)sub[-_ ]?(\d+)(?:/|$)',p,re.I)
+              before=bool(re.search(r'(?:^|[/_ -])(?:pre|before|前测|前)(?:[/_ .-]|$)',p,re.I))
+              after=bool(re.search(r'(?:^|[/_ -])(?:post|after|后测|后)(?:[/_ .-]|$)',p,re.I))
+              ses='pre' if before and not after else 'post' if after and not before else None
+              ok=bool(gr and sub and ses and len(candidates)==1)
+              audit.append(dict(path=p,counts=str(counts),group=gr,subject=sub.group(1) if sub else None,session=ses,usable=ok))
+              if len(examples)<5:
+                  examples.append((p,counts,list(parsed[0][3].keys()) if parsed else [],txt[:300] if not parsed else ''))
+              if not ok:continue
+              a=[v for v in parsed if v[0]==candidates[0]]
+              for i,(_,rt,acc,d) in enumerate(a):
+                  trials.append(dict(subject=f'{gr}{int(sub.group(1)):02d}',group=gr,session=ses,trial=i+1,rt=rt,acc=acc,source=p))
+          print('RAW AUDIT',len(audit),'eligible files',sum(a['usable'] for a in audit))
+          for x in examples:print('EXAMPLE',x)
+          print('PATH AUDIT',[(a['path'],a['counts'],a['session'],a['usable']) for a in audit[:18]])
+          pd.DataFrame(audit).to_csv('results/raw_audit.csv',index=False)
+          if not trials:
+              print('NO VALIDATED TRIAL LOGS; schema review required');raise SystemExit(0)
+          d=pd.DataFrame(trials)
+          n=d.groupby(['subject','session']).source.nunique()
+          valid=n[n==1].index
+          d=d.set_index(['subject','session']).loc[valid].reset_index()
+          d.to_csv('results/validated_trials.csv',index=False)
+          feat=[]
+          for (s,g,t),a in d.groupby(['subject','group','session']):
+              r=a.loc[(a.acc==1)&a.rt.between(150,5000),'rt'].to_numpy()
+              if len(r)<16:continue
+              feat.append(dict(subject=s,group=g,session=t,median_rt=np.median(r),accuracy=a.acc.mean(),rt_cv=r.std(ddof=1)/r.mean(),log_rt_sd=np.log(r).std(ddof=1),tail_spread=np.quantile(r,.9)-np.median(r)))
+          f=pd.DataFrame(feat);f.to_csv('results/behavior_features.csv',index=False)
+          print('BEHAVIOR COUNTS',f.groupby(['group','session']).size().to_string() if len(f) else 'none')
+          out=[]
+          if len(f):
+              for metric in ['median_rt','accuracy','rt_cv','log_rt_sd','tail_spread']:
+                  w=f.pivot(index=['subject','group'],columns='session',values=metric).dropna().reset_index()
+                  if len(w)<20 or w.group.nunique()!=3:continue
+                  m=smf.ols("post ~ pre + C(group, Treatment(reference='traditional'))",w).fit(cov_type='HC3',use_t=True)
+                  k="C(group, Treatment(reference='traditional'))[T.vr]";ci=m.conf_int().loc[k]
+                  out.append(dict(metric=metric,n=len(w),estimate=m.params[k],p=m.pvalues[k],low=ci.iloc[0],high=ci.iloc[1]))
+          o=pd.DataFrame(out)
+          if len(o):
+              o['holm']=multipletests(o.p,method='holm')[1];o.to_csv('results/behavior_ancova.csv',index=False)
+              print('BEHAVIOR RESULTS',o.to_string(index=False))
+          else:print('NO VALIDATED PAIRED RESULTS')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vr-behavior-audit
+          path: results/
