@@ -181,7 +181,10 @@ def run():
     z=pd.read_pickle(st.PRIVATE/"base.pkl")
     for v in V:z[v]=pd.read_pickle(st.PRIVATE/(v+".pkl"))[v]
     p=z[z.is_panel].copy();q=z[~z.is_panel&z.year.between(2016,2024)].copy()
-    if len(q)!=65725 or q.dropna(subset=V).sport.value_counts().to_dict()!=a.EXPECTED:raise RuntimeError("Reference sample mismatch")
+    q["sport"]=q.sport.replace({"mountain_biking":"cycling","road_cycling":"cycling"})
+    actual=q.dropna(subset=V).sport.value_counts().to_dict()
+    dump("sample_audit.json",dict(eligible=len(q),complete=sum(actual.values()),actual=actual,expected=a.EXPECTED,panel_rows=len(p),panel_complete=int(p[V].notna().all(axis=1).sum())))
+    if len(q)!=65725 or actual!=a.EXPECTED:raise RuntimeError(f"Reference sample mismatch: {len(q)}, {actual}")
     q["ref_km"]=r.distance_to_ref(q,p)
     strict=[("city","year","month"),("weekday",)]
     loose=[("city","month"),("city","year"),("weekday",)]
@@ -222,4 +225,14 @@ def test():
     bb,_,_=fit(zz,zz.y,xx,[("city","date"),("city","sport"),("sport","weekday")])
     assert np.max(np.abs(bb-np.arange(1,4)*.15))<.07,bb
     print("Unified PPML synthetic count, scaling, joint cluster and composition checks passed",flush=True)
-if __name__=="__main__":{"test":test,"run":run}[sys.argv[1]]()
+def preflight():
+    z=pd.read_pickle(st.PRIVATE/"base.pkl")
+    q=z[~z.is_panel&z.year.between(2016,2024)].copy()
+    before=q.sport.value_counts().to_dict()
+    q["sport"]=q.sport.replace({"mountain_biking":"cycling","road_cycling":"cycling"})
+    after=q.sport.value_counts().to_dict()
+    dump("preflight.json",dict(eligible=len(q),before=before,after=after,expected_complete=a.EXPECTED,panel_rows=int(z.is_panel.sum())))
+    if len(q)!=65725 or set(after)!=set(a.EXPECTED) or any(after[s]<a.EXPECTED[s] for s in S) or int(z.is_panel.sum())!=98640:
+        raise RuntimeError(f"Raw sample mismatch: {len(q)}, {after}")
+    print("Pre-weather sport normalization and sample audit passed",after,flush=True)
+if __name__=="__main__":{"test":test,"run":run,"preflight":preflight}[sys.argv[1]]()
