@@ -1,4 +1,4 @@
-name: Unified four-sport weather audit
+name: Unified four-sport weather audit (corrected categories)
 on:
   workflow_dispatch:
   push:
@@ -54,6 +54,7 @@ jobs:
           name: unified-weather-audit
           path: |
             unified_weather_audit/
+            running_weather_audit/
             staged_results/tracks/
             staged_results/prec/
             staged_results/tmean/
