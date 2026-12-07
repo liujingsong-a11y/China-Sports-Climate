@@ -37,6 +37,206 @@ manifest={}
 for line in (root/'SHA256SUMS.txt').read_text().splitlines():
  if line.strip():
   digest,name=line.split(maxsplit=1); manifest[name.lstrip('*').removeprefix('./')]=digest.lower()
+
+# Round 12: daily step totals versus CPET-calibrated heart-rate exposure.
+# Separate measurement agreement (not criterion validity) from incremental glycemic association.
+# Previously completed event analyses remain below; this run deliberately analyzes only person-days.
+import statsmodels.api as sm
+import statsmodels.formula.api as smf
+from scipy.linalg import qr
+from patsy import dmatrices
+from sklearn.model_selection import LeaveOneGroupOut
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import Ridge
+from statsmodels.stats.multitest import multipletests
+dayrows=[]; daudit=[]; schemas=set()
+def get_verified(f,key):
+ p=f/Path(key).name
+ if key not in manifest: raise ValueError('not in manifest')
+ if not p.exists():
+  subprocess.run(['aws','s3','cp','--no-sign-request','s3://physionet-open/but-cgm/1.0.0/'+key,str(p),'--only-show-errors'],check=True)
+ with p.open('rb') as ff:
+  if hashlib.file_digest(ff,'sha256').hexdigest()!=manifest[key]:raise ValueError('checksum')
+ return p
+for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
+ s=f.name;person=s[:3]
+ try:
+  p=get_verified(f,f'{s}/{s}_daily_steps_summary.csv')
+  stp=read(p); schemas.add(tuple(stp.columns))
+  dc=next((c for c in stp if c.lower() in ('date','timestamp','day','time','datetime')),None)
+  sc=next((c for c in stp if c.lower().strip() in ('steps','step count','step_count','daily steps','daily_steps','number of steps','total steps','total_steps','stepcount','steps count')),None)
+  if sc is None:
+   matches=[c for c in stp if 'step' in c.lower()]
+   if len(matches)==1:sc=matches[0]
+  if dc is None or sc is None:
+   daudit.append('steps schema: '+str(list(stp.columns)));continue
+  # Only positive counts, one unambiguous value per calendar date.
+  stp['day']=time(stp[dc]).dt.normalize();stp['steps']=num(stp[sc])
+  stp=stp.dropna(subset=['day','steps'])
+  stp=stp[stp.steps.between(1,100000)]
+  stp=stp[stp.groupby('day').steps.transform('nunique')==1].drop_duplicates('day')
+  if stp.empty:daudit.append('no valid steps');continue
+  cp=read(get_verified(f,f'{s}/{s}_CPET_summary.csv'))
+  rr=cp[cp.Data.astype(str).str.strip().str.upper()=='HR']
+  if len(rr)!=1:daudit.append('CPET HR row');continue
+  vt1,vt2,peak=[num(rr[c]).iloc[0] for c in ('VT1','VT2','VO2peak')]
+  if not 30<vt1<vt2<peak<=220:daudit.append('CPET threshold invalid');continue
+  g=read(f/(s+'_CGM.csv'));g['t']=time(g.Timestamp);g['v']=num(g.Glycemia)
+  g=g.dropna(subset=['t','v']);g=g[g.v.between(2,25)].groupby('t').v.median().sort_index()
+  if g.empty:daudit.append('CGM missing');continue
+  meal=read(f/(s+'_meals.csv'));meal['t']=time(meal.Time);meal['c']=num(meal.Carbs)
+  a=read(f/(s+'_activities.csv'));a['st']=time(a.Date);a['en']=a.st+pd.to_timedelta(a.Duration,errors='coerce')
+  a=a.dropna(subset=['st','en']);a=a[a.en>a.st]
+  ac=next((c for c in a if c.lower().strip() in ('activity','activity type','activity_type','type','sport','sport type','name','activity name')),None)
+  for _,row in stp.iterrows():
+   day=row.day; end=day+pd.Timedelta(days=1)
+   # Do not extrapolate partial first/last recording dates.
+   if day<g.index.min().normalize()+pd.Timedelta(days=1) or day>=g.index.max().normalize():
+    daudit.append('boundary day');continue
+   hp=f/f'{s}_{day:%Y-%m-%d}_HR.csv'
+   if not hp.exists():daudit.append('HR day unavailable');continue
+   h=read(hp);q=num(h.QRS);rr=num(h.RR);hr=num(h.HR)
+   med=rr.rolling(21,center=True,min_periods=5).median()
+   ok=q.between(0,86399999)&rr.between(273,2000)&hr.between(30,220)&((rr-med).abs()<=.3*med)&((hr-60000/rr).abs()<=1)
+   hh=pd.DataFrame({'q':q[ok],'rr':rr[ok],'hr':hr[ok]}).drop_duplicates('q').sort_values('q')
+   if hh.empty:daudit.append('no valid HR');continue
+   hh['minute']=(hh.q//60000).astype(int)
+   mn=hh.groupby('minute').agg(rr=('rr','sum'),hr=('hr','median'))
+   mn=mn[mn.rr.between(42000,72000)]
+   if len(mn)<.75*1440 or min(((mn.index>=i)&(mn.index<i+360)).sum() for i in (0,360,720,1080))<.6*360:
+    daudit.append('HR coverage');continue
+   gg=g.loc[(g.index>=day)&(g.index<end)]
+   # Unique occupied 5-minute slots, not raw row count.
+   gg=gg.groupby(gg.index.floor('5min')).median()
+   if len(gg)<.8*288 or min(((gg.index>=day+i*60*M)&(gg.index<day+(i+6)*60*M)).sum() for i in (0,6,12,18))<.6*72:
+    daudit.append('CGM coverage');continue
+   mm=meal[(meal.t>=day)&(meal.t<end)]
+   carbs=float(mm.c.sum()) if len(mm)>0 and mm.c.notna().all() else np.nan
+   # Heart-rate exposure in valid minutes, not a direct measure of work or PA.
+   above=float((mn.hr>vt1).mean()*1440);above2=float((mn.hr>vt2).mean()*1440)
+   awake=mn[(mn.index>=360)&(mn.index<1380)]
+   awake_dose=float((awake.hr>vt1).mean()*1020) if len(awake)>=.75*1020 else np.nan
+   iv=a[(a.st<end)&(a.en>day)]
+   # Exclude days with CPET testing as logged activity; do not count lab tests as habitual activity.
+   if ac and iv[ac].astype(str).str.contains('cpet',case=False).any():
+    daudit.append('CPET day');continue
+   mins=0.;nonwalk=0.;logged=0
+   for _,r in iv.iterrows():
+    dur=(min(r.en,end)-max(r.st,day))/M
+    mins+=dur
+    if ac and not any(w in str(r[ac]).lower() for w in ('walk','run','hike','jog')):nonwalk+=dur
+   if ac:
+    for m in mn.index:
+     t=day+int(m)*M
+     if ((iv.st<=t)&(iv.en>t)).any():logged+=int(mn.loc[m,'hr']>vt1)
+   dayrows.append(dict(person=person,session=s,day=day,steps=float(row.steps),dose=above,dose2=above2,awake=awake_dose,hr_minutes=len(mn),cgm_bins=len(gg),cv=100*float(gg.std(ddof=1)/gg.mean()),mean=float(gg.mean()),carbs=carbs,mealcount=len(mm),weekend=int(day.weekday()>=5),activity_minutes=mins,nonwalk_minutes=nonwalk if ac else np.nan,logged_dose=logged if ac else np.nan))
+   daudit.append('included')
+ except Exception as e:daudit.append('session '+type(e).__name__+': '+str(e)[:100])
+print('R12 STEPS SCHEMAS:',json.dumps([list(x) for x in sorted(schemas)]))
+print('R12 AUDIT:',json.dumps(pd.Series(daudit,dtype=str).value_counts().to_dict()))
+dd=pd.DataFrame(dayrows)
+if dd.empty:
+ print('R12 NO ELIGIBLE DAYS');sys.exit(0)
+# Prevent overlapping repeated recording sessions from producing duplicate person-days.
+dupe=int(dd.duplicated(['person','day'],keep=False).sum())
+dd=dd[~dd.duplicated(['person','day'],keep=False)].copy()
+print('R12 SAMPLE:',json.dumps({'days':len(dd),'people':int(dd.person.nunique()),'sessions':int(dd.session.nunique()),'duplicate_days_removed':dupe,'diet_complete':int(dd.carbs.notna().sum())}))
+if dd.empty:sys.exit(0)
+print('R12 DESCRIPTIVES:',dd[['steps','dose','dose2','hr_minutes','cgm_bins','cv','mean','carbs']].describe().to_string())
+rng=np.random.default_rng(2026120713)
+def ci_mean(a):
+ a=np.asarray(a,float);a=a[np.isfinite(a)]
+ if len(a)<2:return [float(a.mean()),None,None] if len(a) else [None,None,None]
+ b=rng.choice(a,(4000,len(a)),replace=True).mean(axis=1)
+ return [float(a.mean()),float(np.quantile(b,.025)),float(np.quantile(b,.975))]
+# Within-person near-equal step days (within 10% AND <=1000 steps).
+pairs=[]
+for person,q in dd.groupby('person'):
+ vals=q.to_dict('records')
+ for i in range(len(vals)):
+  for j in range(i):
+   a,b=vals[i],vals[j];gap=abs(a['steps']-b['steps'])
+   if gap<=1000 and gap<=.1*(a['steps']+b['steps'])/2:
+    pairs.append(dict(person=person,step_gap=gap,dose_gap=abs(a['dose']-b['dose']),dose2_gap=abs(a['dose2']-b['dose2']),large_gap=float(abs(a['dose']-b['dose'])>=30),same_session=a['session']==b['session'],both_nonwalk_zero=a['nonwalk_minutes']==b['nonwalk_minutes']==0))
+p=pd.DataFrame(pairs)
+if not p.empty:
+ for label,q in [('all',p),('same_session',p[p.same_session]),('no_logged_nonwalking',p[p.both_nonwalk_zero])]:
+  if len(q):
+   x=q.groupby('person')[['step_gap','dose_gap','dose2_gap','large_gap']].mean()
+   print('R12 STEP-MATCHED:',label,json.dumps({'pairs':len(q),'people':len(x),'metrics':{c:ci_mean(x[c]) for c in x}}))
+# Within-person rank correlation of steps and VT1 exposure; equal participant weighting.
+cors=[]
+for _,q in dd.groupby('person'):
+ if len(q)>=3 and q.steps.nunique()>1 and q.dose.nunique()>1:
+  cors.append(q.steps.corr(q.dose,method='spearman'))
+print('R12 WITHIN CORRELATION:',json.dumps({'people':len(cors),'mean_rho_ci':ci_mean(cors)}))
+dd['steps_k']=dd.steps/1000;dd['dose30']=dd.dose/30;dd['dose2_30']=dd.dose2/30;dd['awake30']=dd.awake/30
+dd['carbs100']=dd.carbs/100;dd['hrcov']=dd.hr_minutes/1440;dd['cgmcov']=dd.cgm_bins/288
+dd['activity60']=dd.activity_minutes/60;dd['nonwalk60']=dd.nonwalk_minutes/60
+cov=['steps_k','carbs100','mealcount','weekend','hrcov','cgmcov']
+results=[]
+def fit12(data,label,outcome='cv',x='dose30',cs=None,equal=False,group='person'):
+ cs=cov if cs is None else cs
+ q=data.dropna(subset=[outcome,x]+cs).copy()
+ q=q[q.groupby(group)[group].transform('size')>=2]
+ if q.person.nunique()<15 or len(q)<q[group].nunique()+20:
+  print('R12 SKIP:',label,len(q),q.person.nunique());return
+ yy,zz=dmatrices(outcome+' ~ '+' + '.join(cs+['C('+group+')']),q,return_type='dataframe')
+ y=yy.to_numpy().ravel();Z=zz.to_numpy();xx=q.loc[zz.index,x].to_numpy()
+ w=1/q.loc[zz.index].groupby('person').person.transform('size').to_numpy() if equal else np.ones(len(y))
+ _,R,piv=qr(Z*np.sqrt(w[:,None]),mode='economic',pivoting=True)
+ d=np.abs(np.diag(R));rank=int((d>np.finfo(float).eps*max(Z.shape)*d[0]).sum());Z=Z[:,sorted(piv[:rank])]
+ X=np.column_stack([Z,xx]);G=q.loc[zz.index,'person'].to_numpy()
+ if np.linalg.matrix_rank(X)<=rank or len(y)-rank-1<10:print('R12 NONESTIMABLE:',label);return
+ fit=sm.WLS(y,X,weights=w).fit(cov_type='cluster',cov_kwds={'groups':G},use_t=True)
+ l,u=fit.conf_int()[-1]
+ results.append(dict(spec=label,outcome=outcome,predictor=x,people=q.person.nunique(),days=len(q),coef=fit.params[-1],lo=l,hi=u,p=fit.pvalues[-1]))
+ return q,y,Z,X,G,fit
+main=fit12(dd,'primary_VT1_CV')
+fit12(dd,'equal_participant',equal=True)
+fit12(dd,'VT2_CV',x='dose2_30')
+fit12(dd,'daytime_VT1_CV',x='awake30')
+fit12(dd[dd.hr_minutes>=.85*1440],'higher_HR_coverage')
+fit12(dd,'adjust_logged_activity',cs=cov+['activity60','nonwalk60'])
+fit12(dd[dd.nonwalk_minutes==0],'no_logged_nonwalking')
+fit12(dd,'same_session',group='session')
+fit12(dd,'secondary_mean_glucose',outcome='mean')
+# Lagged endpoint with exact calendar adjacency and same session; adjust prior CV.
+lag=dd.merge(dd[['person','session','day','cv']].assign(day=lambda t:t.day-pd.Timedelta(days=1)).rename(columns={'cv':'next_cv'}),on=['person','session','day'],how='inner')
+fit12(lag,'secondary_nextday_CV',outcome='next_cv',cs=cov+['cv'])
+if main:
+ q,y,Z,X,G,fit=main;uniq=np.unique(G);ix=[np.flatnonzero(G==p) for p in uniq]
+ loo=[np.linalg.lstsq(X[G!=p],y[G!=p],rcond=None)[0][-1] for p in uniq]
+ print('R12 LOO:',json.dumps({'min':float(min(loo)),'max':float(max(loo)),'positive_fraction':float(np.mean(np.asarray(loo)>0))}))
+ null=sm.OLS(y,Z).fit();pinv=np.linalg.pinv(X);bread=np.linalg.pinv(X.T@X);n,k=X.shape;ng=len(ix);corr=ng/(ng-1)*(n-1)/(n-k)
+ def t12(y):
+  b=pinv@y;r=y-X@b;score=np.stack([X[j].T@r[j] for j in ix])
+  se=np.sqrt(max(0.,corr*np.sum((score@bread[-1])**2)))
+  return b[-1]/se if se>0 else np.nan
+ obs=t12(y);ds=[]
+ for _ in range(4999):
+  sign=np.ones(n)
+  for j,ss in zip(ix,rng.choice([-1.,1.],ng)):sign[j]=ss
+  ds.append(t12(null.fittedvalues+null.resid*sign))
+ ds=np.asarray(ds);ds=ds[np.isfinite(ds)]
+ print('R12 WILD:',json.dumps({'t':obs,'p':float((1+(np.abs(ds)>=abs(obs)).sum())/(len(ds)+1)),'draws':len(ds)}))
+# Participant-held-out same-day prediction (not future forecast).
+pq=dd.dropna(subset=['cv','dose30']+cov).reset_index(drop=True)
+if pq.person.nunique()>=15:
+ pred={k:np.full(len(pq),np.nan) for k in ('steps','combined')}
+ for tr,te in LeaveOneGroupOut().split(pq,groups=pq.person):
+  for name,cols in [('steps',cov),('combined',cov+['dose30'])]:
+   model=make_pipeline(StandardScaler(),Ridge(alpha=10));model.fit(pq.iloc[tr][cols],pq.cv.iloc[tr]);pred[name][te]=model.predict(pq.iloc[te][cols])
+ e=pd.DataFrame({k:np.abs(v-pq.cv.to_numpy()) for k,v in pred.items()});e['person']=pq.person
+ e=e.groupby('person').mean()
+ print('R12 LOSO:',json.dumps({'people':len(e),'days':len(pq),'steps_mae':float(e.steps.mean()),'combined_mae':float(e.combined.mean()),'improvement_ci':ci_mean(e.steps-e.combined)}))
+if results:
+ t=pd.DataFrame(results);t['holm_all']=multipletests(t.p,method='holm')[1]
+ t.to_csv(out/'daily_threshold_r12.csv',index=False);print('R12 MODELS:');print(t.to_string(index=False))
+# Public artifact aggregate only.
+sys.exit(0)
+
 accfiles={k for k in manifest if k.endswith('_ACC.h5')}
 acc_downloaded=set()
 def load_acc_day(session,day):
