@@ -1,0 +1,120 @@
+name: NHANES window pilot
+on:
+  push:
+    branches: [nhanes-window-pilot]
+    paths: ['.github/workflows/nhanes-window-pilot.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas
+      - name: Download public data
+        run: |
+          mkdir data
+          for v in scsslsteps scrfsteps PAXPREDM PAXFLGSM; do
+            curl -fL --retry 3 "https://physionet.org/files/minute-level-step-count-nhanes/1.0.3/csv/nhanes_1440_${v}.csv.xz" -o "data/${v}.csv.xz"
+          done
+          curl -fL --retry 3 https://physionet.org/files/minute-level-step-count-nhanes/1.0.3/SHA256SUMS.txt -o data/SHA256SUMS.txt
+      - name: Run pilot
+        shell: bash
+        run: |
+          mkdir results
+          python - <<'PY'
+          import numpy as np, pandas as pd, itertools, hashlib, pathlib, json
+          root=pathlib.Path('data')
+          keys=['SEQN','PAXDAYM','PAXDAYWM']
+          mins=[f'min_{i:04d}' for i in range(1,1441)]
+          names=['scsslsteps','scrfsteps','PAXPREDM','PAXFLGSM']
+          manifest={line.split()[-1].lstrip('*').split('/')[-1]:line.split()[0] for line in (root/'SHA256SUMS.txt').read_text().splitlines() if len(line.split())>=2}
+          for v in names:
+              p=root/(v+'.csv.xz')
+              expected=manifest.get('nhanes_1440_'+v+'.csv.xz')
+              # CSV and XPT names differ, so each hash is unique.
+              if expected is None or hashlib.sha256(p.read_bytes()).hexdigest()!=expected:
+                  raise ValueError('Checksum mismatch or missing manifest entry: '+v)
+          ranges=[np.arange(420,660-4),np.arange(660,900-4),np.arange(900,1320-4)]
+          fixed=np.array([480,780,1080])
+          configs=[(a,t) for a in names[:2] for t in [0,5]]
+          records={c:[] for c in configs}
+          seen=set()
+          pending=[]
+          current=None
+          total_days=0
+          def finish(rows):
+              if not rows: return
+              pid=rows[0][0]
+              if pid in seen: raise ValueError('Subject rows not contiguous')
+              seen.add(pid)
+              rows=sorted(rows,key=lambda r:r[1])
+              if len({r[1] for r in rows})!=len(rows): raise ValueError('Duplicate day')
+              valid=[]
+              for _,day,s1,s2,wear,flag in rows:
+                  if day in [1,9]: continue
+                  ok=(wear==1)&(flag==0)&np.isfinite(s1)&np.isfinite(s2)&(s1>=0)&(s2>=0)
+                  if ok.sum()>=600: valid.append((s1,s2,ok))
+              if len(valid)<6: return
+              for ai,a in enumerate(names[:2]):
+                  for t in [0,5]:
+                      def mask(v):
+                          good=v[2]&(v[ai]<=t)
+                          return np.lib.stride_tricks.sliding_window_view(good,5).all(axis=1)
+                      arr=np.stack([mask(v) for v in valid])
+                      train=arr[:4].mean(axis=0)
+                      test=arr[4:]
+                      personal=np.array([r[np.argmax(train[r])] for r in ranges])
+                      records[(a,t)].append((pid,train,test,personal))
+          readers=[pd.read_csv(root/(v+'.csv.xz'),usecols=keys+mins,chunksize=256) for v in names]
+          for parts in itertools.zip_longest(*readers):
+              if any(x is None for x in parts): raise ValueError('File length mismatch')
+              k=parts[0][keys].reset_index(drop=True)
+              if any(not k.equals(x[keys].reset_index(drop=True)) for x in parts[1:]):
+                  raise ValueError('Files are not aligned; key-based join required')
+              vals=[p[mins].to_numpy(dtype=np.float32) for p in parts[:3]]
+              raw=parts[3][mins]
+              # Boolean flags may be read as strings, bool or missing.
+              flag=raw.replace({'TRUE':1,'FALSE':0,True:1,False:0}).to_numpy(dtype=np.float32)
+              for i,(pid,day,weekday) in enumerate(k.itertuples(index=False,name=None)):
+                  pid=int(pid)
+                  if current is not None and pid!=current:
+                      finish(pending); pending=[]
+                  current=pid
+                  pending.append((pid,int(day),vals[0][i].copy(),vals[1][i].copy(),vals[2][i].copy(),flag[i].copy()))
+                  total_days+=1
+          finish(pending)
+          summaries=[]
+          for (alg,threshold), rec in records.items():
+              if not rec: raise ValueError('No eligible participants')
+              # Population schedule is estimated exclusively using training days.
+              pooled=np.mean([r[1] for r in rec],axis=0)
+              pop=np.array([r[np.argmax(pooled[r])] for r in ranges])
+              per=[]
+              for pid,train,test,personal in rec:
+                  d={'SEQN':pid,'test_days':len(test)}
+                  for label,idx in [('fixed',fixed),('population',pop),('personal',personal)]:
+                      hits=test[:,idx]
+                      d[label+'_hit']=hits.mean()
+                      d[label+'_full']=hits.all(axis=1).mean()
+                  per.append(d)
+              df=pd.DataFrame(per)
+              # Descriptive participant-level bootstrap, not survey-weighted inference.
+              rng=np.random.default_rng(20261208)
+              delta=(df.personal_hit-df.population_hit).to_numpy()
+              boots=np.array([rng.choice(delta,len(delta),replace=True).mean() for _ in range(1000)])
+              result={'algorithm':alg,'threshold_steps_per_minute':threshold,'n':len(df),'test_person_days':int(df.test_days.sum()),'population_start_minutes':pop.tolist(),'personal_minus_population_hit':float(delta.mean()),'bootstrap_ci95':np.quantile(boots,[.025,.975]).tolist()}
+              result.update({c:float(df[c].mean()) for c in df.columns if c.endswith(('_hit','_full'))})
+              summaries.append(result)
+          output={'total_subjects_read':len(seen),'total_days_read':total_days,'results':summaries,'limitations':'Unweighted exploratory results. Low-step windows are not observed free time or intervention adherence. First four valid days train; subsequent >=2 days test. Thresholds exploratory. No causal inference.'}
+          pathlib.Path('results/summary.json').write_text(json.dumps(output,indent=2))
+          print(json.dumps(output,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nhanes-window-pilot
+          path: results/
