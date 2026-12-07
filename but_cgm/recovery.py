@@ -218,6 +218,53 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
      mx=np.column_stack([np.ones(len(lm)),xnorm,lm])
      if np.linalg.matrix_rank(mx)==3:
       rec['hr_motion_slope10']=float(np.linalg.lstsq(mx,v[:,3],rcond=None)[0][1]/10)
+   # R11: pre-exercise low-movement HRV and fixed 15-30 min exercise glucose.
+   # Equal-length epochs, no meals during the baseline, continuity check avoids bridging rejected RR.
+   rec['hrv_status']='duration_or_baseline_meal'
+   if dur>=30 and not ((meal.t>=st-30*M)&(meal.t<st)).any():
+    rec['hrv_status']='exercise_window_coverage'
+    gx=g.iloc[g.index.searchsorted(st+15*M):g.index.searchsorted(st+30*M)]
+    vv=v[pos<30]
+    if len(gx)>=3 and len(vv)>=24 and (pos<15).sum()>=12 and ((pos>=15)&(pos<30)).sum()>=12:
+     rec['fixed_g']=float(gx.mean());rec['fixed_hr10']=float(vv[:,3].mean()/10)
+     rec['fixed_motion']=float(np.log(max(vv[:,0].mean(),1e-9)))
+     rec['fixed_vt1_dose']=float(np.mean(vv[:,3]>vt1)) if np.isfinite(vt1) else np.nan
+     epochs=[]
+     for offset in (-30,-25,-20,-15):
+      lo=st+offset*M; hi=lo+5*M; day=lo.normalize()
+      if hi>day+pd.Timedelta(days=1):continue
+      if day not in acccache: acccache[day]=load_acc_day(s,day)
+      ar=acccache[day]
+      if ar is None:continue
+      sec=(lo-day).total_seconds(); l=int(np.ceil(sec/5));u=int(np.floor((sec+300)/5))
+      aa=ar[l:u];aa=aa[np.isfinite(aa[:,:3]).all(axis=1)&(aa[:,2]>0)]
+      if len(aa)<54:continue
+      ratio=aa[:,0]/aa[:,2]
+      hh=h.iloc[h.index.searchsorted(lo):h.index.searchsorted(hi)]
+      rr=hh.rr.to_numpy(); dt=np.diff(hh.index.asi8)/1e6
+      if len(rr)<100 or not .95<=rr.sum()/300000<=1.02:continue
+      # Infer dataset interval convention from timestamp agreement within this epoch.
+      e1=np.abs(dt-rr[1:]);e0=np.abs(dt-rr[:-1])
+      good=(e1<=12) if np.median(e1)<=np.median(e0) else (e0<=12)
+      if good.mean()<.95:continue
+      dr=np.diff(rr)[good]
+      rmssd=np.sqrt(np.mean(dr**2))
+      if not np.isfinite(rmssd) or rmssd<=0:continue
+      hrmed=float(hh.hr.median())
+      # Exclude nonstationary heart rate; no inference of posture or measured respiration.
+      if abs(hh.hr.iloc[:len(hh)//2].median()-hh.hr.iloc[len(hh)//2:].median())>8:continue
+      epochs.append([np.log(rmssd),np.log(max(np.std(rr,ddof=1),1e-9)),hrmed/10,float(np.median(ratio)),float(np.quantile(ratio,.9)),float(good.mean())])
+     rec['hrv_status']='insufficient_valid_low_motion_epochs'
+     if epochs:
+      ep=np.asarray(epochs);rec['hrv_valid_epochs']=len(ep)
+      for tag,cut,tail in [('strict',.03,.10),('relaxed',.05,.15)]:
+       sub=ep[(ep[:,3]<=cut)&(ep[:,4]<=tail)]
+       rec['hrv_n_'+tag]=len(sub)
+       if len(sub)>=2:
+        rec['lnrmssd_'+tag]=float(np.median(sub[:,0]));rec['lnsdnn_'+tag]=float(np.median(sub[:,1]))
+        rec['prehr10_'+tag]=float(np.median(sub[:,2]));rec['premotion_'+tag]=float(np.median(sub[:,3]))
+        rec['hrv_contiguity_'+tag]=float(np.min(sub[:,5]))
+        if tag=='strict':rec['hrv_status']='included'
    accrows.append(rec)
    return 'included'
   def history_event(i,r):
@@ -943,3 +990,97 @@ if not ad.empty and 'hr_timing10' in ad and 'post_glucose' in ad and 'fit9' in g
   if idx.any():r10.loc[idx,'holm_time_contrasts']=multipletests(r10.loc[idx,'p'],method='holm')[1]
   r10.to_csv(out/'timing_final_r10.csv',index=False)
   print('R10 MODELS:');print(r10.to_string(index=False))
+
+# Round 11: distinct exploratory hypothesis: pre-exercise HRV and glucose response
+# at fixed elapsed exercise time, conditional on exercise dose and baseline context.
+# Primary outcome: average CGM at 15-30 min; primary predictor lnRMSSD per doubling.
+# No participant/event-level records exported.
+if not ad.empty and 'hrv_status' in ad:
+ import statsmodels.api as sm
+ from patsy import dmatrices
+ from scipy.linalg import qr
+ from statsmodels.stats.multitest import multipletests
+ from sklearn.model_selection import LeaveOneGroupOut
+ from sklearn.compose import ColumnTransformer
+ from sklearn.preprocessing import StandardScaler,OneHotEncoder
+ from sklearn.pipeline import make_pipeline
+ from sklearn.linear_model import Ridge
+ print('R11 AUDIT:',json.dumps(ad.hrv_status.value_counts().to_dict()))
+ if 'lnrmssd_strict' in ad:
+  h11=ad.copy(); h11['person_activity']=h11.person.astype(str)+'|'+h11.activity
+  for tag in ['strict','relaxed']:
+   if 'lnrmssd_'+tag in h11:
+    h11['rmssd2_'+tag]=h11['lnrmssd_'+tag]/np.log(2)
+    h11['sdnn2_'+tag]=h11['lnsdnn_'+tag]/np.log(2)
+  cv=['fixed_hr10','fixed_motion','base','slope','carbs','meal_gap','sinclock','cosclock']
+  qcols=['rmssd2_strict','fixed_g','prehr10_strict','premotion_strict']+cv
+  qp=h11.dropna(subset=qcols).copy()
+  print('R11 STRICT SAMPLE:',len(qp),qp.person.nunique())
+  print('R11 QC:',qp[['lnrmssd_strict','hrv_n_strict','hrv_contiguity_strict','premotion_strict']].describe().to_string())
+  r11=[]
+  def model11(data,label,x='rmssd2_strict',tag='strict',group='person',extra=None,equal=False,y='fixed_g',custom=None):
+   cs=custom if custom is not None else cv+['prehr10_'+tag,'premotion_'+tag]+(extra or [])
+   q=data.dropna(subset=[x,y]+cs).copy()
+   q=q[q.groupby(group)[group].transform('size')>=2]
+   if q.person.nunique()<15 or len(q)<q[group].nunique()+15:
+    print('R11 SKIP:',label,len(q),q.person.nunique());return
+   f=y+' ~ '+' + '.join(cs+['C('+group+')']+(['C(activity)'] if group=='person' else []))
+   yy,zz=dmatrices(f,q,return_type='dataframe')
+   yv=yy.to_numpy().ravel();Z=zz.to_numpy();xx=q.loc[zz.index,x].to_numpy()
+   w=1/q.loc[zz.index].groupby('person').person.transform('size').to_numpy() if equal else np.ones(len(yv))
+   _,R,piv=qr(Z*np.sqrt(w[:,None]),mode='economic',pivoting=True)
+   dd=np.abs(np.diag(R));rank=int((dd>np.finfo(float).eps*max(Z.shape)*dd[0]).sum());Z=Z[:,sorted(piv[:rank])]
+   X=np.column_stack([Z,xx]);G=q.loc[zz.index,'person'].to_numpy()
+   if np.linalg.matrix_rank(X)<=rank or len(yv)-rank-1<10:
+    print('R11 NONESTIMABLE:',label,len(yv),rank);return
+   fit=sm.WLS(yv,X,weights=w).fit(cov_type='cluster',cov_kwds={'groups':G},use_t=True)
+   l,u=fit.conf_int()[-1]
+   r11.append(dict(spec=label,n=q.person.nunique(),events=len(q),coef=fit.params[-1],lo=l,hi=u,p=fit.pvalues[-1]))
+   return q,yv,Z,X,G,fit
+  main11=model11(qp,'primary')
+  model11(qp,'same_activity',group='person_activity')
+  model11(qp,'equal_person_weight',equal=True)
+  model11(qp[qp.activity.isin(['walking','running'])],'walking_running')
+  model11(qp,'CPET_dose',extra=['fixed_vt1_dose'])
+  model11(qp,'alternate_SDNN',x='sdnn2_strict')
+  if 'rmssd2_relaxed' in h11:model11(h11,'relaxed_motion_QC',x='rmssd2_relaxed',tag='relaxed')
+  model11(qp[qp.hrv_n_strict>=3],'three_or_more_epochs')
+  # Secondary hypothesis: does day-specific HRV modify the within-person dose response?
+  iq=qp.copy()
+  iq['rmssd_w']=iq.rmssd2_strict-iq.groupby('person').rmssd2_strict.transform('mean')
+  iq['dose_w']=iq.fixed_hr10-iq.groupby('person').fixed_hr10.transform('mean')
+  iq['hrv_x_dose']=iq.rmssd_w*iq.dose_w
+  model11(iq,'secondary_interaction',x='hrv_x_dose',extra=['rmssd_w','dose_w'])
+  if main11:
+   q,yv,Z,X,G,fit=main11
+   uniq=np.unique(G);ix=[np.flatnonzero(G==p) for p in uniq];rng11=np.random.default_rng(2026120711)
+   loo=[np.linalg.lstsq(X[G!=p],yv[G!=p],rcond=None)[0][-1] for p in uniq]
+   print('R11 LOO:',json.dumps({'min':float(min(loo)),'max':float(max(loo)),'positive_fraction':float(np.mean(np.asarray(loo)>0))}))
+   null=sm.OLS(yv,Z).fit();pinv=np.linalg.pinv(X);bread=np.linalg.pinv(X.T@X);n,k=X.shape;ng=len(ix)
+   corr=ng/(ng-1)*(n-1)/(n-k)
+   def t11(y):
+    b=pinv@y;r=y-X@b;score=np.stack([X[j].T@r[j] for j in ix])
+    se=np.sqrt(max(0.,corr*np.sum((score@bread[-1])**2)))
+    return b[-1]/se if se>0 else np.nan
+   obs=t11(yv); draws=[]
+   for _ in range(4999):
+    sign=np.ones(n)
+    for j,ss in zip(ix,rng11.choice([-1.,1.],ng)):sign[j]=ss
+    draws.append(t11(null.fittedvalues+null.resid*sign))
+   dd=np.asarray(draws);dd=dd[np.isfinite(dd)]
+   print('R11 WILD:',json.dumps({'t':obs,'p':float((1+np.sum(np.abs(dd)>=abs(obs)))/(len(dd)+1)),'draws':len(dd)}))
+  if qp.person.nunique()>=15:
+   pq=qp.reset_index(drop=True); baseline=cv+['prehr10_strict','premotion_strict']
+   pred={k:np.full(len(pq),np.nan) for k in ['baseline','HRV']}
+   for tr,te in LeaveOneGroupOut().split(pq,groups=pq.person):
+    for k,cs in [('baseline',baseline),('HRV',baseline+['rmssd2_strict'])]:
+     pp=ColumnTransformer([('numeric',StandardScaler(),cs),('activity',OneHotEncoder(handle_unknown='ignore'),['activity'])])
+     m=make_pipeline(pp,Ridge(alpha=10));m.fit(pq.iloc[tr],pq.fixed_g.iloc[tr]);pred[k][te]=m.predict(pq.iloc[te])
+   err=pd.DataFrame({k:np.abs(v-pq.fixed_g.to_numpy()) for k,v in pred.items()});err['person']=pq.person
+   err=err.groupby('person').mean(); d=(err.baseline-err.HRV).to_numpy()
+   b=np.random.default_rng(2026120712).choice(d,(4000,len(d)),replace=True).mean(axis=1)
+   print('R11 LOSO:',json.dumps({'people':len(err),'events':len(pq),'baseline_mae':float(err.baseline.mean()),'hrv_mae':float(err.HRV.mean()),'improvement':float(d.mean()),'ci':np.quantile(b,[.025,.975]).tolist()}))
+  if r11:
+   tab11=pd.DataFrame(r11);tab11['holm_all']=multipletests(tab11.p,method='holm')[1]
+   tab11.to_csv(out/'preexercise_hrv_r11.csv',index=False);print('R11 MODELS:');print(tab11.to_string(index=False))
+ else:print('R11 NO STRICT HRV EPOCHS')
