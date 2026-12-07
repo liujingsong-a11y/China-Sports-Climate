@@ -21,6 +21,10 @@ jobs:
           import numpy as np,pandas as pd,statsmodels.formula.api as smf
           from statsmodels.stats.multitest import multipletests
           session=requests.Session()
+          import time
+          from requests.adapters import HTTPAdapter
+          from urllib3.util.retry import Retry
+          session.mount('https://', HTTPAdapter(max_retries=Retry(total=5,backoff_factor=3,status_forcelist=[429,500,502,503,504],allowed_methods=['GET'],respect_retry_after_header=True)))
           retry=Retry(total=5,backoff_factor=4,status_forcelist=[429,500,502,503,504],allowed_methods=['GET'],respect_retry_after_header=True)
           session.mount('https://',HTTPAdapter(max_retries=retry))
           def get(u,timeout):
