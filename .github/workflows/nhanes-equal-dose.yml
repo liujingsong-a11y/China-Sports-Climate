@@ -1,0 +1,192 @@
+name: NHANES equal dose opportunity gap
+on:
+  push:
+    branches: [nhanes-window-pilot]
+    paths: ['.github/workflows/nhanes-equal-dose.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas
+      - name: Download public data
+        run: |
+          mkdir data
+          for v in scsslsteps scrfsteps PAXPREDM PAXFLGSM PAXMTSM; do
+            curl -fL --retry 3 "https://physionet.org/files/minute-level-step-count-nhanes/1.0.3/csv/nhanes_1440_${v}.csv.xz" -o "data/${v}.csv.xz"
+          done
+          curl -fL --retry 3 https://physionet.org/files/minute-level-step-count-nhanes/1.0.3/SHA256SUMS.txt -o data/SHA256SUMS.txt
+          for pair in '2011 G' '2013 H'; do
+            read -r year suffix <<< "$pair"
+            for file in DEMO OCQ; do
+              curl -fL --retry 3 "https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/$year/DataFiles/${file}_${suffix}.xpt" -o "data/${file}_${suffix}.xpt"
+            done
+          done
+      - name: Run pilot
+        shell: bash
+        run: |
+          mkdir results
+          python - <<'PY'
+          import numpy as np, pandas as pd, itertools, hashlib, pathlib, json
+          root=pathlib.Path('data')
+          keys=['SEQN','PAXDAYM','PAXDAYWM']
+          mins=[f'min_{i:04d}' for i in range(1,1441)]
+          names=['scsslsteps','scrfsteps','PAXPREDM','PAXFLGSM','PAXMTSM']
+          manifest={line.split()[-1].lstrip('*').split('/')[-1]:line.split()[0] for line in (root/'SHA256SUMS.txt').read_text().splitlines() if len(line.split())>=2}
+          for v in names:
+              p=root/(v+'.csv.xz')
+              expected=manifest.get('nhanes_1440_'+v+'.csv.xz')
+              # CSV and XPT names differ, so each hash is unique.
+              if expected is None or hashlib.sha256(p.read_bytes()).hexdigest()!=expected:
+                  raise ValueError('Checksum mismatch or missing manifest entry: '+v)
+          demo=[]
+          for cycle,suffix in [(2011,'G'),(2013,'H')]:
+              d=pd.read_sas(root/('DEMO_'+suffix+'.xpt'),format='xport')
+              o=pd.read_sas(root/('OCQ_'+suffix+'.xpt'),format='xport')
+              d=d[['SEQN','RIDAGEYR','RIAGENDR','INDFMPIR','WTMEC2YR','SDMVSTRA','SDMVPSU']].merge(o[['SEQN','OCD150','OCQ180']],on='SEQN',how='left',validate='one_to_one')
+              d['cycle']=cycle
+              demo.append(d)
+          demo=pd.concat(demo,ignore_index=True).set_index('SEQN',verify_integrity=True)
+          people=[]; seen=set(); pending=[]; current=None; total_days=0
+          def finish(rows):
+              if not rows:return
+              pid=rows[0][0]
+              if pid in seen:raise ValueError('Subject rows not contiguous')
+              seen.add(pid)
+              if pid not in demo.index:return
+              rows=sorted(rows,key=lambda r:r[1])
+              if len({r[1] for r in rows})!=len(rows):raise ValueError('Duplicate day')
+              valid=[]
+              for _,day,s1,s2,wear,flag,mims in rows:
+                  if day in [1,9]:continue
+                  ok=(wear==1)&(flag==0)&np.isfinite(s1)&np.isfinite(s2)&(s1>=0)&(s2>=0)&np.isfinite(mims)&(mims>=0)
+                  if ok.sum()>=600:
+                      valid.append(np.stack([ok&(s1<=0),ok&(s2<=0),ok&(mims<10.558),ok&(mims<5),ok&(s1<=0)&(mims<10.558),ok]))
+              if len(valid)>=6:people.append((pid,np.stack(valid)))
+          readers=[pd.read_csv(root/(v+'.csv.xz'),usecols=keys+mins,chunksize=256) for v in names]
+          for parts in itertools.zip_longest(*readers):
+              if any(x is None for x in parts):raise ValueError('File length mismatch')
+              k=parts[0][keys].reset_index(drop=True)
+              if any(not k.equals(x[keys].reset_index(drop=True)) for x in parts[1:]):raise ValueError('File keys mismatch')
+              vals=[p[mins].to_numpy(dtype=np.float32) for p in parts[:3]]
+              flag=parts[3][mins].replace({'TRUE':1,'FALSE':0,True:1,False:0}).to_numpy(dtype=np.float32)
+              mims=parts[4][mins].to_numpy(dtype=np.float32)
+              for i,(pid,day,weekday) in enumerate(k.itertuples(index=False,name=None)):
+                  pid=int(pid)
+                  if current is not None and pid!=current:finish(pending);pending=[]
+                  current=pid
+                  pending.append((pid,int(day),vals[0][i].copy(),vals[1][i].copy(),vals[2][i].copy(),flag[i].copy(),mims[i].copy()))
+                  total_days+=1
+          finish(pending)
+          ids=np.array([p[0] for p in people])
+          meta=demo.loc[ids].reset_index()
+          adult=(meta.RIDAGEYR>=20).to_numpy()
+          weights=meta.WTMEC2YR.to_numpy()/2
+          cycles=meta.cycle.to_numpy()
+          N=len(ids)
+          assert N and all(np.isfinite(weights)) and all(weights>0)
+          def wmean(x,w):return float(np.sum(x*w)/np.sum(w))
+          # Design-based SE for fixed fitted rules, conditional on inclusion and trained models.
+          # Domain estimation retains zero influence for all sampled examined participants outside the domain.
+          psu=demo.loc[demo.WTMEC2YR>0,['cycle','SDMVSTRA','SDMVPSU']].drop_duplicates()
+          clusters=list(psu.groupby(['cycle','SDMVSTRA']).SDMVPSU.apply(list).items())
+          def estimate(x,mask):
+              w=weights*mask
+              n=int(mask.sum())
+              if n<30 or w.sum()==0:return {'n':n,'mean':None,'ci95':None}
+              m=wmean(x,w)
+              z=w*(x-m)/w.sum()
+              d=meta[['cycle','SDMVSTRA','SDMVPSU']].copy()
+              d['z']=z
+              g=d.groupby(['cycle','SDMVSTRA','SDMVPSU']).z.sum().to_dict()
+              var=0.;df=0
+              for (c,s),p in clusters:
+                  a=np.array([g.get((c,s,u),0.) for u in p])
+                  if len(a)>1:var+=len(a)/(len(a)-1)*np.sum((a-a.mean())**2);df+=len(a)-1
+              e=1.96*np.sqrt(var)
+              return {'n':n,'mean':m,'ci95':[float(m-e),float(m+e)],'design_df':df}
+          def smooth(x):
+              p=np.pad(x,((0,0),(15,15)),mode='edge')
+              cs=np.concatenate([np.zeros((len(x),1)),np.cumsum(p,axis=1)],axis=1)
+              return (cs[:,31:]-cs[:,:-31])/31
+          def select(scores,blocks,L,ref=None):
+              out=[]
+              for j,(lo,hi) in enumerate(blocks):
+                  r=np.arange(lo,hi-L+1)
+                  v=scores[:,r]; mx=v.max(axis=1,keepdims=True)
+                  target=(lo+hi-L)//2 if ref is None else ref[:,j,None]
+                  out.append(r[np.argmin(np.where(np.isclose(v,mx,rtol=0,atol=1e-9),np.abs(r[None,:]-target),1e9),axis=1)])
+              return np.stack(out,axis=1)
+          def evaluate(test,idx):
+              a=np.array([[m[:,ix].mean(),m[:,ix].all(axis=1).mean()] for m,ix in zip(test,idx)])
+              return a
+          def dynamic(g,test,blocks,L,history):
+              out=[]; oracle=[]; prompts=[]
+              for low,m in zip(g,test):
+                  prev=np.lib.stride_tricks.sliding_window_view(low,history).all(axis=-1)
+                  hit=[];up=[];tr=[]
+                  for lo,hi in blocks:
+                      r=np.arange(lo+history,hi-L+1)
+                      cand=r[prev[r-history]]
+                      tr.append(bool(len(cand)))
+                      hit.append(bool(len(cand) and m[cand[0]]))
+                      # Same allowable times for both dynamic and oracle.
+                      up.append(bool(m[r].any()))
+                  out.append(hit);oracle.append(up);prompts.append(tr)
+              def pair(x):
+                  a=np.array(x);return [a.mean(),a.all(axis=1).mean()]
+              return pair(out),pair(oracle),float(np.mean(prompts))
+          configs=[]; subgroups=[]
+          allmask=np.ones(N,dtype=bool)
+          domains={'all':allmask,'adult':adult,'2011_2012':cycles==2011,'2013_2014':cycles==2013}
+          age=meta.RIDAGEYR.to_numpy();pir=meta.INDFMPIR.to_numpy();sex=meta.RIAGENDR.to_numpy();hrs=meta.OCQ180.to_numpy()
+          work=meta.OCD150.to_numpy()==1
+          groups={'age_20_39':adult&(age<40),'age_40_59':(age>=40)&(age<60),'age_60_plus':age>=60,'pir_below_1.3':adult&(pir<1.3),'pir_1.3_to_3.5':adult&(pir>=1.3)&(pir<3.5),'pir_3.5_plus':adult&(pir>=3.5),'male':adult&(sex==1),'female':adult&(sex==2),'work_under_35':adult&work&(hrs>=0)&(hrs<35),'work_35_49':adult&work&(hrs>=35)&(hrs<50),'work_50_plus':adult&work&(hrs>=50)&(hrs<168),'not_working':adult&(meta.OCD150.to_numpy()==4)}
+          for k,label in enumerate(['SCSSL_zero','SCRF_zero','MIMS_lt_10.558','MIMS_lt_5','SCSSL_zero_and_MIMS_lt_10.558']):
+              for L,nslots in [(15,1),(5,3),(3,5)]:
+                  print('Analyzing',label,L,nslots,flush=True)
+                  edges=np.linspace(420,1320,nslots+1,dtype=int)
+                  blocks=list(zip(edges[:-1],edges[1:]))
+                  # All methods including fixed and oracle are restricted to the same candidate starts.
+                  blocks=[(lo+5,hi) for lo,hi in blocks]
+                  arr=[np.lib.stride_tricks.sliding_window_view(p[1][:,k,:],L,axis=1).all(axis=-1) for p in people]
+                  train=np.stack([a[:4].mean(axis=0,dtype=np.float32) for a in arr])
+                  test=[a[4:] for a in arr]
+                  pop=np.empty_like(train)
+                  for c in [2011,2013]:
+                      other=(cycles!=c)
+                      pop[cycles==c]=np.average(train[other],axis=0,weights=weights[other])
+                  ps=smooth(train); gs=smooth(pop)
+                  groupidx=select(gs,blocks,L)
+                  fixidx=np.tile(np.array([(lo+hi-L)//2 for lo,hi in blocks]),(N,1))
+                  results={'fixed':evaluate(test,fixidx),'population':evaluate(test,groupidx),'personal':evaluate(test,select(ps,blocks,L,groupidx)),'shrink16':evaluate(test,select((ps+4*gs)/5,blocks,L,groupidx))}
+                  # Pass original block boundaries: dynamic imposes same 5-minute minimum history.
+                  d,o,tr=zip(*[dynamic(p[1][4:,k,:],m,[(lo-5,hi) for lo,hi in blocks],L,5) for p,m in zip(people,test)])
+                  results['dynamic']=np.array(d);results['oracle']=np.array(o)
+                  entry={'definition':label,'minutes':L,'prompts_per_day':nslots,'target_minutes':15,'test_person_days':sum(map(len,test)),'n':N,'trigger_rate_weighted':wmean(np.array(tr),weights),'domains':{}}
+                  for dom,mask in domains.items():
+                      metrics={}
+                      for method,a in results.items():
+                          metrics[method]={'hit':estimate(a[:,0],mask),'full_15min':estimate(a[:,1],mask),'matched_minutes':estimate(15*a[:,0],mask),'gap_to_oracle':estimate(results['oracle'][:,0]-a[:,0],mask),'delta_vs_population':estimate(a[:,0]-results['population'][:,0],mask)}
+                      entry['domains'][dom]=metrics
+                  configs.append(entry)
+                  if L==5:
+                      for group,mask in groups.items():
+                          subgroups.append({'definition':label,'group':group,'n':int(mask.sum()),'oracle':estimate(results['oracle'][:,0],mask),'population':estimate(results['population'][:,0],mask),'dynamic':estimate(results['dynamic'][:,0],mask),'population_gap':estimate(results['oracle'][:,0]-results['population'][:,0],mask),'dynamic_gap':estimate(results['oracle'][:,0]-results['dynamic'][:,0],mask),'dynamic_gain':estimate(results['dynamic'][:,0]-results['population'][:,0],mask)})
+                  print(json.dumps({'definition':label,'minutes':L,'adult':entry['domains']['adult']}),flush=True)
+          output={'n':N,'adult_n':int(adult.sum()),'original_subjects':len(seen),'original_days':total_days,'configs':configs,'subgroups':subgroups,'limitations':'MEC weights applied without additional correction for six-valid-day selection; estimates conditional on eligible participants, not guaranteed nationally representative. Taylor variance conditional on fitted models; normal CI; no multiplicity correction. Opposite cycle group prior, individual first 4 valid days, later held-out days. Equal scheduled duration not actual exercise dose; prompt counts and spacing differ. MIMS thresholds proxy low movement not sitting or free time. Dynamic historical replay; oracle future-aware. Subgroups descriptive not adjusted for confounding.'}
+          pathlib.Path('results/summary.json').write_text(json.dumps(output,indent=2))
+          print('RESULT_JSON_BEGIN')
+          print(json.dumps(output))
+          print('RESULT_JSON_END')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nhanes-equal-dose
+          path: results/
