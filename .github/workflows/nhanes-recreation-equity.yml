@@ -1,0 +1,43 @@
+name: NHANES recreation equity validation
+on:
+  push:
+    branches: [nhanes-window-pilot]
+    paths: ['.github/workflows/nhanes-recreation-equity.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Validate Python syntax
+        run: python -m py_compile analysis/nhanes_recreation_equity.py
+      - run: python -m pip install numpy pandas scipy
+      - name: Download public data
+        run: |
+          mkdir data
+          for v in scsslsteps scrfsteps PAXPREDM PAXFLGSM PAXMTSM; do
+            curl -fL --retry 3 "https://physionet.org/files/minute-level-step-count-nhanes/1.0.3/csv/nhanes_1440_${v}.csv.xz" -o "data/${v}.csv.xz"
+          done
+          curl -fL --retry 3 https://physionet.org/files/minute-level-step-count-nhanes/1.0.3/SHA256SUMS.txt -o data/SHA256SUMS.txt
+          for pair in '2011 G' '2013 H'; do
+            read -r year suffix <<< "$pair"
+            for file in DEMO OCQ PAQ; do
+              curl -fL --retry 3 "https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/$year/DataFiles/${file}_${suffix}.xpt" -o "data/${file}_${suffix}.xpt"
+            done
+          done
+      - name: Run recreation analysis
+        run: |
+          mkdir -p results
+          python -u analysis/nhanes_recreation_equity.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nhanes-recreation-equity
+          path: results/
+          if-no-files-found: warn
