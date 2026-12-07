@@ -34,6 +34,8 @@ jobs:
         run: timeout --kill-after=30s 75m python analysis/heterogeneity_robustness_audit.py tracks
       - name: Prepare fixed-location daily weather panel
         run: python analysis/running_weather_audit.py panel
+      - name: Verify four-sport sample before weather downloads
+        run: python analysis/unified_weather_audit.py preflight
       - name: Match precipitation
         run: timeout --kill-after=30s 65m python analysis/staged_analysis.py prec
       - name: Match temperature
