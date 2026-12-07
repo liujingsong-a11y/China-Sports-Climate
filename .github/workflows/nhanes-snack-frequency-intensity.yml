@@ -711,7 +711,9 @@ jobs:
               # Do not recode skipped detailed items as no difficulty; aid users explicitly classified limited.
               q['mobility_limit']=np.select([q.PFQ054.eq(1)|q.PFQ061B.isin([2,3,4])|q.PFQ061C.isin([2,3,4]),q.PFQ054.eq(2)&q.PFQ061B.eq(1)&q.PFQ061C.eq(1)],[1.,0.],default=np.nan)
               q['cycle']=yr
-              limitations.append(q[['SEQN','cycle','any_limit','walk_aid','mobility_limit']])
+              q['walk_quarter']=q.PFQ061B.map({1:0.,2:1.,3:1.,4:1.})
+              q['stairs']=q.PFQ061C.map({1:0.,2:1.,3:1.,4:1.})
+              limitations.append(q[['SEQN','cycle','any_limit','walk_aid','mobility_limit','walk_quarter','stairs']])
           p=p.merge(pd.concat(limitations),on=['SEQN','cycle'],how='left',validate='one_to_one')
           print('PFQ_AUDIT',p.groupby('cycle')[['any_limit','walk_aid','mobility_limit']].agg(['count','mean']).to_json(),flush=True)
           lm=[]
@@ -729,7 +731,7 @@ jobs:
           phys=['LBDHDD','nonHDL','logTG','logHOMA','TyG','LBXGH','logGlu','logIns','med','DXDTOPF','DXDTRPF','DXDTOFAT','DXXTRFAT']
           prior=['step_alg_cv','step_minute_disagreement','ac_mims_corr','mims_zero_mean','mims_zero_share','bout10_step_share','mims_cv','mims_top10_share','peak30_cadence','cadence_p90','no_high60']
           prior+= [c for c in p.columns if c.startswith(('loo_cv_','loo_min_'))]
-          keep=list(dict.fromkeys(keep+phys+prior+[c for c in p.columns if c.startswith('es_')]))
+          keep=list(dict.fromkeys(keep+phys+prior+['walk_quarter','stairs','steps_consensus','mims','cadence_cv','bout10_step_share','active_minutes','conc10','cluster10','ilr1','mx30','mx120']+[c for c in p.columns if c.startswith('es_')]))
           ff=full[['SEQN','cycle','SDMVSTRA','SDMVPSU','WTMEC4','WTFAST4']].merge(p[keep],on=['SEQN','cycle'],how='left',validate='one_to_one')
           ff=ff.merge(full[['SEQN','cycle','RIDAGEYR','RIAGENDR']].rename(columns={'RIDAGEYR':'target_age','RIAGENDR':'target_sex'}),on=['SEQN','cycle'],how='left',validate='one_to_one')
           ff.to_csv('data/mortality_analysis.csv',index=False)
@@ -1100,6 +1102,154 @@ jobs:
             cat("BOUT PROFILE SENSITIVITY CSV\n")
             write.table(b[!main & (b$p_rep<.05 | b$y %in% c("grip_max","MGDCGSZ")),c("def","typ","model","y","beta_11","beta_13","p_rep")],row.names=FALSE,sep=",",quote=FALSE)
           }
+          RS
+      - name: Cross-cycle incremental mobility discrimination and prognosis
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pandas as pd, numpy as np
+          from sklearn.compose import ColumnTransformer
+          from sklearn.preprocessing import StandardScaler, OneHotEncoder, SplineTransformer
+          from sklearn.pipeline import make_pipeline
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.metrics import roc_auc_score, average_precision_score, brier_score_loss, log_loss
+          from scipy.special import logit
+          import statsmodels.api as sm
+          d=pd.read_csv('data/mortality_analysis.csv',low_memory=False)
+          d=d[(d.RIDAGEYR>=60)&(d.WTMEC4>0)].copy()
+          for lab in ['main','lower']:
+              pre=f'es_{lab}_bp_'
+              d[lab+'_t']=d[pre+'time']/10
+              d[lab+'_j']=d[pre+'signal']/d[pre+'time']/10
+              d[lab+'_o']=np.log1p(d[pre+'outside'].clip(lower=0))
+              d[lab+'_f']=np.log2(1+d[pre+'count'])
+              for k in ['vote20','vote40','vote10','loo_actilife','loo_adept','loo_oak','loo_stepcount','loo_verisense']:
+                  for c in ['hi','unc']:
+                      d[f'{lab}_{k}_{c}']=10*d[pre+k+'_'+c]/d[pre+'time']
+          d['log_grip']=np.log(d.grip_max.where(d.grip_max>0))
+          d['log_active']=np.log1p(d.active_minutes)
+          d['log_peak30']=np.log1p(d.peak30_cadence)
+          d['log_cad90']=np.log1p(d.cadence_p90)
+          d['log_cadcv']=np.log1p(d.cadence_cv)
+          cats=['RIAGENDR','RIDRETH3','smoking','cvd','cancer','diabetes']
+          clin=['RIDAGEYR','BMXBMI','BMXHT','INDFMPIR','log_grip']
+          motion=['logsteps_consensus','logmims','log_active','log_peak30','log_cad90','log_cadcv','bout10_step_share','mims_cv','mims_top10_share','wake','valid_days']
+          def makefit(x,features,cats,spline,weights):
+              cat=[v for v in cats if v in features]
+              spl=[v for v in spline if v in features]
+              lin=[v for v in features if v not in cat+spl]
+              pp=ColumnTransformer([('linear',StandardScaler(),lin),('spline',make_pipeline(SplineTransformer(n_knots=4,degree=2,include_bias=False),StandardScaler()),spl),('cat',OneHotEncoder(handle_unknown='ignore'),cat)])
+              model=make_pipeline(pp,LogisticRegression(C=1,max_iter=2000,solver='lbfgs'))
+              model.fit(x[features],x.y,logisticregression__sample_weight=weights/weights.mean())
+              return model
+          def metrics(y,p,w):
+              return np.array([roc_auc_score(y,p,sample_weight=w),average_precision_score(y,p,sample_weight=w),brier_score_loss(y,p,sample_weight=w),log_loss(y,p,sample_weight=w,labels=[0,1])])
+          def boot(y,p0,p1,w,groups,seed,B=799):
+              rng=np.random.default_rng(seed)
+              vals=[]
+              strata=[list(z.groupby('SDMVPSU').indices.values()) for _,z in groups.groupby('SDMVSTRA',sort=True)]
+              # groupby indices above are local to each stratum, translate via original row indices
+              strata=[ [g.index.to_numpy() for _,g in z.groupby('SDMVPSU',sort=True)] for _,z in groups.groupby('SDMVSTRA',sort=True)]
+              for _ in range(B):
+                  ix=np.concatenate([np.concatenate([ps[j] for j in rng.integers(0,len(ps),len(ps))]) for ps in strata])
+                  if len(np.unique(y[ix]))<2:continue
+                  vals.append(metrics(y[ix],p1[ix],w[ix])-metrics(y[ix],p0[ix],w[ix]))
+              a=np.array(vals)
+              if len(a)<B*.8:raise ValueError('bootstrap support too low')
+              return np.quantile(a,[.025,.975],axis=0),np.minimum(1,2*np.minimum((1+(a<=0).sum(0))/(len(a)+1),(1+(a>=0).sum(0))/(len(a)+1)))
+          res=[]; audit=[]
+          for outcome in ['mobility_limit','walk_quarter','stairs']:
+              for lab,typ,scenario in [('main','vote20','primary'),('lower','vote20','lower'),('main','vote40','vote40'),('main','loo_actilife','loo_actilife'),('main','loo_adept','loo_adept'),('main','loo_oak','loo_oak'),('main','loo_stepcount','loo_stepcount'),('main','loo_verisense','loo_verisense')]:
+                  common=[lab+'_'+k for k in ['t','j','o','f']]
+                  prof=[f'{lab}_{typ}_hi',f'{lab}_{typ}_unc']
+                  full=clin+cats+motion+common
+                  cols=list(dict.fromkeys(full+prof+[outcome,'cycle','WTMEC4','SDMVSTRA','SDMVPSU']))
+                  x=d[cols].replace([np.inf,-np.inf],np.nan).dropna().rename(columns={outcome:'y'})
+                  x=x[x[lab+'_t']>0].copy()
+                  if outcome!='mobility_limit' and scenario!='primary':continue
+                  for train_year,test_year in [(2011,2013),(2013,2011)]:
+                      tr=x[x.cycle==train_year].copy();te=x[x.cycle==test_year].copy()
+                      if min(len(tr),len(te))<200 or min(tr.y.value_counts().min(),te.y.value_counts().min())<25:continue
+                      w=tr.WTMEC4.to_numpy()
+                      for bench in (['clinical','strong'] if scenario=='primary' else ['strong']):
+                          base=clin+cats+common+(motion if bench=='strong' else [])
+                          add=base+prof
+                          spl=['RIDAGEYR','BMXBMI','logsteps_consensus','logmims',lab+'_t',lab+'_f']
+                          m0=makefit(tr,base,cats,spl,w);m1=makefit(tr,add,cats,spl,w)
+                          p0=m0.predict_proba(te[base])[:,1];p1=m1.predict_proba(te[add])[:,1]
+                          # Fixed training-cycle median, not an outcome-selected cut point.
+                          z=tr.sort_values('logmims');mid=z.loc[z.WTMEC4.cumsum()>=z.WTMEC4.sum()/2,'logmims'].iloc[0]
+                          for subset in (['all','above_median_mims'] if outcome=='mobility_limit' and scenario=='primary' and bench=='strong' else ['all']):
+                              ix=np.ones(len(te),dtype=bool) if subset=='all' else te.logmims.to_numpy()>=mid
+                              y=te.y.to_numpy()[ix];wt=te.WTMEC4.to_numpy()[ix]
+                              if len(y)<100 or min(y.sum(),len(y)-y.sum())<20:continue
+                              pa=p0[ix];pb=p1[ix]
+                              a=metrics(y,pa,wt);b=metrics(y,pb,wt)
+                              g=te.loc[ix,['SDMVSTRA','SDMVPSU']].reset_index(drop=True)
+                              # Only primary full-sample comparisons use bootstrap; others are point-estimate sensitivities.
+                              if scenario=='primary' and bench=='strong':
+                                  ci,p=boot(y,pa,pb,wt,g,20261207+train_year+(subset!='all'))
+                              else:ci=np.full((2,4),np.nan);p=np.full(4,np.nan)
+                              row=dict(outcome=outcome,scenario=scenario,benchmark=bench,subset=subset,train=train_year,test=test_year,n_train=len(tr),n_test=len(y),events=int(y.sum()))
+                              for k,name in enumerate(['auc','ap','brier','logloss']):
+                                  row.update({name+'_base':a[k],name+'_add':b[k],name+'_delta':b[k]-a[k],name+'_lo':ci[0,k],name+'_hi':ci[1,k],name+'_p':p[k]})
+                              for k,pr in [('base',pa),('add',pb)]:
+                                  try:
+                                      mm=sm.GLM(y,sm.add_constant(logit(np.clip(pr,1e-6,1-1e-6))),family=sm.families.Binomial(),freq_weights=wt/wt.mean()).fit()
+                                      row['cal_intercept_'+k]=mm.params[0];row['cal_slope_'+k]=mm.params[1]
+                                  except Exception:pass
+                              res.append(row)
+          out=pd.DataFrame(res)
+          out.to_csv('results/bout_mobility_increment.csv',index=False)
+          print('MOBILITY INCREMENT PRIMARY CSV',flush=True)
+          print(out[(out.scenario=='primary')].to_csv(index=False),flush=True)
+          print('MOBILITY INCREMENT SENSITIVITY CSV',flush=True)
+          print(out[(out.scenario!='primary')][['scenario','train','test','n_test','auc_delta','ap_delta','brier_delta']].to_csv(index=False),flush=True)
+          PY
+          Rscript - <<'RS'
+          library(survey)
+          library(survival)
+          library(splines)
+          options(survey.lonely.psu="adjust",survey.adjust.domain.lonely=TRUE)
+          d<-read.csv("data/mortality_analysis.csv")
+          for(v in c("RIAGENDR","RIDRETH3","smoking","cvd","cancer","diabetes"))d[[v]]<-factor(d[[v]])
+          d$time5<-pmin(d$months,60)
+          d$death5<-as.integer(d$died==1&d$months<=60)
+          d$H<-d$es_main_bp_vote20_hi/10
+          d$U<-d$es_main_bp_vote20_unc/10
+          d$T<-d$es_main_bp_time/10
+          d$J<-d$es_main_bp_signal/d$es_main_bp_time/10
+          d$O<-log1p(pmax(d$es_main_bp_outside,0))
+          d$F<-log2(1+d$es_main_bp_count)
+          d$W<-d$es_main_bp_wake
+          d$D<-d$es_main_bp_days
+          d$loggrip<-log(ifelse(d$grip_max>0,d$grip_max,NA))
+          base<-c("ns(RIDAGEYR,df=3)","RIAGENDR","RIDRETH3","INDFMPIR","ns(BMXBMI,df=3)","smoking","cvd","cancer","diabetes","W","D","J","O","F","ns(T,df=3)","U","logsteps_consensus","logmims","cadence_p90","peak30_cadence")
+          res<-list()
+          for(yr in c(2011,2013)){
+            f<-d[d$cycle==yr&is.finite(d$WTMEC4)&d$WTMEC4>0,]
+            des<-svydesign(ids=~SDMVPSU,strata=~SDMVSTRA,weights=~WTMEC4,nest=TRUE,data=f)
+            for(model in c("without_mobility","with_mobility","exclude_early_deaths")){
+              terms<-c(base,"H")
+              if(model!="without_mobility")terms<-c(terms,"mobility_limit","loggrip")
+              ff<-as.formula(paste0("Surv(time5,death5)~",paste(terms,collapse="+")))
+              ok<-f$RIDAGEYR>=60&f$eligible==1&f$months>0&f$T>0&complete.cases(f[,all.vars(ff)])
+              if(model=="exclude_early_deaths")ok<-ok&f$months>12
+              ok[is.na(ok)]<-FALSE
+              if(sum(ok)<200||sum(f$death5[ok])<50)next
+              tryCatch({
+                dd<-des[ok,]
+                if(model=="exclude_early_deaths"){
+                  dd<-update(dd,start=12)
+                  ff<-update(ff,Surv(start,time5,death5)~.)
+                }
+                m<-svycoxph(ff,dd)
+                b<-coef(m)["H"];se<-sqrt(vcov(m)["H","H"]);df<-degf(dd)
+                res[[length(res)+1]]<-data.frame(yr,model,n=sum(ok),events=sum(f$death5[ok]),HR=exp(unname(b)),lo=exp(unname(b-qt(.975,df)*se)),hi=exp(unname(b+qt(.975,df)*se)),p=unname(2*pt(-abs(b/se),df)))
+              },error=function(e)cat("MORTALITY MODEL ERROR",yr,model,conditionMessage(e),"\n"))
+            }
+          }
+          if(length(res)){a<-do.call(rbind,res);write.csv(a,"results/bout_mortality_exploratory.csv",row.names=FALSE);cat("BOUT MORTALITY CSV\n");write.table(a,row.names=FALSE,sep=",",quote=FALSE)}
           RS
       - uses: actions/upload-artifact@v4
         if: always()
