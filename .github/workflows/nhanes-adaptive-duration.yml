@@ -1,0 +1,330 @@
+name: NHANES adaptive duration policy
+on:
+  push:
+    branches: [nhanes-window-pilot]
+    paths: ['.github/workflows/nhanes-adaptive-duration.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas
+      - name: Download public data
+        run: |
+          mkdir data
+          for v in scsslsteps scrfsteps PAXPREDM PAXFLGSM PAXMTSM; do
+            curl -fL --retry 3 "https://physionet.org/files/minute-level-step-count-nhanes/1.0.3/csv/nhanes_1440_${v}.csv.xz" -o "data/${v}.csv.xz"
+          done
+          curl -fL --retry 3 https://physionet.org/files/minute-level-step-count-nhanes/1.0.3/SHA256SUMS.txt -o data/SHA256SUMS.txt
+          for pair in '2011 G' '2013 H'; do
+            read -r year suffix <<< "$pair"
+            for file in DEMO OCQ; do
+              curl -fL --retry 3 "https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/$year/DataFiles/${file}_${suffix}.xpt" -o "data/${file}_${suffix}.xpt"
+            done
+          done
+      - name: Run pilot
+        shell: bash
+        run: |
+          mkdir results
+          python - <<'PY'
+          import numpy as np, pandas as pd, itertools, hashlib, pathlib, json
+          root=pathlib.Path('data')
+          keys=['SEQN','PAXDAYM','PAXDAYWM']
+          mins=[f'min_{i:04d}' for i in range(1,1441)]
+          names=['scsslsteps','scrfsteps','PAXPREDM','PAXFLGSM','PAXMTSM']
+          manifest={line.split()[-1].lstrip('*').split('/')[-1]:line.split()[0] for line in (root/'SHA256SUMS.txt').read_text().splitlines() if len(line.split())>=2}
+          for v in names:
+              p=root/(v+'.csv.xz')
+              expected=manifest.get('nhanes_1440_'+v+'.csv.xz')
+              # CSV and XPT names differ, so each hash is unique.
+              if expected is None or hashlib.sha256(p.read_bytes()).hexdigest()!=expected:
+                  raise ValueError('Checksum mismatch or missing manifest entry: '+v)
+          demo=[]
+          for cycle,suffix in [(2011,'G'),(2013,'H')]:
+              d=pd.read_sas(root/('DEMO_'+suffix+'.xpt'),format='xport')
+              o=pd.read_sas(root/('OCQ_'+suffix+'.xpt'),format='xport')
+              d=d[['SEQN','RIDAGEYR','RIAGENDR','INDFMPIR','WTMEC2YR','SDMVSTRA','SDMVPSU']].merge(o[['SEQN','OCD150','OCQ180']],on='SEQN',how='left',validate='one_to_one')
+              d['cycle']=cycle
+              demo.append(d)
+          demo=pd.concat(demo,ignore_index=True).set_index('SEQN',verify_integrity=True)
+          people=[]; seen=set(); pending=[]; current=None; total_days=0
+          def finish(rows):
+              if not rows:return
+              pid=rows[0][0]
+              if pid in seen:raise ValueError('Subject rows not contiguous')
+              seen.add(pid)
+              if pid not in demo.index:return
+              rows=sorted(rows,key=lambda r:r[1])
+              if len({r[1] for r in rows})!=len(rows):raise ValueError('Duplicate day')
+              valid=[]
+              for _,day,s1,s2,wear,flag,mims in rows:
+                  if day in [1,9]:continue
+                  ok=(wear==1)&(flag==0)&np.isfinite(s1)&np.isfinite(s2)&(s1>=0)&(s2>=0)&np.isfinite(mims)&(mims>=0)
+                  if ok.sum()>=600:
+                      valid.append(np.stack([ok&(s1<=0),ok&(s2<=0),ok&(mims<10.558),ok&(mims<5),ok&(s1<=0)&(mims<10.558),ok]))
+              if len(valid)>=6:people.append((pid,np.stack(valid)))
+          readers=[pd.read_csv(root/(v+'.csv.xz'),usecols=keys+mins,chunksize=256) for v in names]
+          for parts in itertools.zip_longest(*readers):
+              if any(x is None for x in parts):raise ValueError('File length mismatch')
+              k=parts[0][keys].reset_index(drop=True)
+              if any(not k.equals(x[keys].reset_index(drop=True)) for x in parts[1:]):raise ValueError('File keys mismatch')
+              vals=[p[mins].to_numpy(dtype=np.float32) for p in parts[:3]]
+              flag=parts[3][mins].replace({'TRUE':1,'FALSE':0,True:1,False:0}).to_numpy(dtype=np.float32)
+              mims=parts[4][mins].to_numpy(dtype=np.float32)
+              for i,(pid,day,weekday) in enumerate(k.itertuples(index=False,name=None)):
+                  pid=int(pid)
+                  if current is not None and pid!=current:finish(pending);pending=[]
+                  current=pid
+                  pending.append((pid,int(day),vals[0][i].copy(),vals[1][i].copy(),vals[2][i].copy(),flag[i].copy(),mims[i].copy()))
+                  total_days+=1
+          finish(pending)
+          ids=np.array([p[0] for p in people])
+          meta=demo.loc[ids].reset_index()
+          adult=(meta.RIDAGEYR>=20).to_numpy()
+          weights=meta.WTMEC2YR.to_numpy()/2
+          cycles=meta.cycle.to_numpy()
+          N=len(ids)
+          assert N and all(np.isfinite(weights)) and all(weights>0)
+          def wmean(x,w):return float(np.sum(x*w)/np.sum(w))
+          # Design-based SE for fixed fitted rules, conditional on inclusion and trained models.
+          # Domain estimation retains zero influence for all sampled examined participants outside the domain.
+          psu=demo.loc[demo.WTMEC2YR>0,['cycle','SDMVSTRA','SDMVPSU']].drop_duplicates()
+          clusters=list(psu.groupby(['cycle','SDMVSTRA']).SDMVPSU.apply(list).items())
+          def estimate(x,mask):
+              w=weights*mask
+              n=int(mask.sum())
+              if n<30 or w.sum()==0:return {'n':n,'mean':None,'ci95':None}
+              m=wmean(x,w)
+              z=w*(x-m)/w.sum()
+              d=meta[['cycle','SDMVSTRA','SDMVPSU']].copy()
+              d['z']=z
+              g=d.groupby(['cycle','SDMVSTRA','SDMVPSU']).z.sum().to_dict()
+              var=0.;df=0
+              for (c,s),p in clusters:
+                  a=np.array([g.get((c,s,u),0.) for u in p])
+                  if len(a)>1:var+=len(a)/(len(a)-1)*np.sum((a-a.mean())**2);df+=len(a)-1
+              e=1.96*np.sqrt(var)
+              return {'n':n,'mean':m,'ci95':[float(m-e),float(m+e)],'design_df':df}
+          grid=np.arange(420,1320,5)
+          G=len(grid); Z=25; R=15; GAP=30
+          # Same feature set, candidate times, duration limits and prompt caps for every policy.
+          adultids=np.flatnonzero(adult)
+          train_owner=np.repeat(adultids,4)
+          test_owner=np.concatenate([np.repeat(i,len(people[i][1])-4) for i in adultids])
+          tw=weights[train_owner]/4
+          train_cycle=cycles[train_owner]; test_cycle=cycles[test_owner]
+          test_counts=np.bincount(test_owner,minlength=N)
+          jump=np.ceil((np.arange(16)+GAP)/5).astype(int)
+          def aggregate(x):
+              return np.divide(np.bincount(test_owner,weights=x,minlength=N),test_counts,out=np.zeros(N),where=test_counts>0)
+          def feature(low,valid):
+              # State at time t uses only t-30,...,t-1, no future low-movement label.
+              look=np.lib.stride_tricks.sliding_window_view(low,30,axis=1)[:,grid-30]
+              past=look[:,:,-10:][:,:,::-1]
+              run=np.cumprod(past,axis=2,dtype=np.int8).sum(axis=2)
+              rb=np.digitize(run,[1,2,3,5,10])
+              fb=np.digitize(look.sum(axis=2),[8,15,23])
+              z=(1+rb*4+fb).astype(np.uint8)
+              z[~valid[:,grid-1]]=0
+              return z
+          def targets(a):
+              out=np.zeros((16,len(a),G),dtype=bool)
+              for L in range(1,16):
+                  out[L]=np.lib.stride_tricks.sliding_window_view(a,L,axis=1).all(axis=-1)[:,grid]
+                  out[L,:,grid+L>1320]=False
+              return out
+          hour=(grid-420)//60; H=int(hour.max()+1)
+          def fit(z,y,w):
+              # Empirical state distribution by time, and smoothed conditional outcome probabilities.
+              w=w/w.mean()
+              cell=(hour[None,:]*Z+z).ravel()
+              ww=np.repeat(w,G)
+              count=np.bincount(cell,weights=ww,minlength=H*Z).reshape(H,Z)
+              dist=np.stack([np.bincount(z[:,t],weights=w,minlength=Z) for t in range(G)])
+              dist/=dist.sum(axis=1,keepdims=True)
+              P=np.zeros((G,Z,16),dtype=np.float64)
+              timeonly=np.zeros((G,16))
+              for L in range(1,16):
+                  hits=np.bincount(cell,weights=ww*y[L].ravel(),minlength=H*Z).reshape(H,Z)
+                  globalp=hits.sum()/count.sum()
+                  pooled=(hits.sum(axis=0)+50*globalp)/(count.sum(axis=0)+50)
+                  cond=(hits+50*pooled[None,:])/(count+50)
+                  P[:,:,L]=cond[hour]
+                  timeonly[:,L]=((hits.sum(axis=1)+50*globalp)/(count.sum(axis=1)+50))[hour]
+                  P[grid+L>1320,:,L]=0
+                  timeonly[grid+L>1320,L]=0
+              return P,dist,timeonly
+          def adaptive_dp(P,dist,B,cost):
+              # Approximate finite-horizon control: expected future state distribution is
+              # the training population time-specific marginal, not the test-day future.
+              V=np.zeros((G+1,B+1,R+1),dtype=np.float64)
+              act=np.zeros((G,B+1,R+1,Z),dtype=np.uint8)
+              for t in range(G-1,-1,-1):
+                  best=np.broadcast_to(V[t+1,:,:,None],(B+1,R+1,Z)).copy()
+                  action=act[t]
+                  for L in range(1,min(R,1320-grid[t])+1):
+                      dest=min(t+jump[L],G)
+                      take=V[dest,:B,:R+1-L,None]+L*P[t,None,None,:,L]-cost
+                      take[:,:,0]=-np.inf
+                      cur=best[1:,L:,:]
+                      wins=take>cur+1e-12
+                      np.copyto(cur,take,where=wins)
+                      np.copyto(action[1:,L:,:],L,where=wins)
+                  V[t]=np.sum(best*dist[t,None,None,:],axis=-1)
+              return act,float(V[0,B,R])
+          def fixed_dp(P,dist,lengths,cost):
+              # Same model and timing flexibility; duration sequence is fixed in advance.
+              n=len(lengths)
+              V=np.zeros((G+1,n+1))
+              act=np.zeros((G,n,Z),dtype=np.uint8)
+              for t in range(G-1,-1,-1):
+                  for j,L in enumerate(lengths):
+                      skip=V[t+1,j]
+                      if grid[t]+L<=1320:
+                          take=L*P[t,:,L]-cost+V[min(t+jump[L],G),j+1]
+                          wins=take>skip+1e-12;wins[0]=False
+                          act[t,j,wins]=L
+                          V[t,j]=np.dot(np.where(wins,take,skip),dist[t])
+                      else:V[t,j]=skip
+              return act,float(V[0,0])
+          def replay(z,y,act,B,lengths=None):
+              d=len(z)
+              t=np.zeros(d,dtype=np.int16)
+              p=np.zeros(d,dtype=np.int8); used=np.zeros(d,dtype=np.int8)
+              matched=np.zeros(d,dtype=np.int8); hits=np.zeros(d,dtype=np.int8)
+              freq=np.zeros((d,16),dtype=np.int8)
+              for _ in range(G):
+                  i=np.flatnonzero((t<G)&(p<B)&(used<R))
+                  if lengths is not None:i=i[p[i]<len(lengths)]
+                  if not len(i):break
+                  j=t[i];state=z[i,j]
+                  L=act[j,B-p[i],R-used[i],state] if lengths is None else act[j,p[i],state]
+                  take=L>0
+                  t[i]+=1
+                  r=i[take]; q=j[take]; ll=L[take]
+                  if len(r):
+                      assert np.all(z[r,q]>0) and np.all(grid[q]+ll<=1320)
+                      success=y[ll,r,q]
+                      # Outcomes scored offline only; future decisions update scheduled dose, not matched dose.
+                      matched[r]+=ll*success; hits[r]+=success
+                      p[r]+=1;used[r]+=ll;freq[r,ll]+=1
+                      t[r]=np.minimum(q+jump[ll],G)
+              assert np.all(matched<=used) and np.all(used<=R) and np.all(p<=B)
+              return np.stack([matched,p,used,hits],axis=1),freq
+          def fixed_candidates(B):
+              # Constant duration (final residual permitted); include shorter scheduled totals
+              # so the comparator can also trade target completion for high-probability windows.
+              out=set()
+              for L in range(1,16):
+                  seq=[];rem=15
+                  for j in range(B):
+                      if rem==0:break
+                      q=min(L,rem);seq.append(q);rem-=q
+                  out.add(tuple(seq))
+              if B>=2:out.update([(7,8),(8,7)])
+              if B>=5:out.update([(1,2,3,4,5),(5,4,3,2,1)])
+              return sorted(out)
+          def pack(x):
+              matched,p,used,hits=x.T
+              return {'matched':aggregate(matched),'prompts':aggregate(p),'scheduled':aggregate(used),'failed_prompts':aggregate(p-hits),'full':aggregate(matched==15),'scheduled_full':aggregate(used==15),'at_least_10':aggregate(matched>=10),'at_least_5':aggregate(matched>=5)}
+          # Conditional prediction accuracy for the same future event at each allowed decision time.
+          def calibration(z,y,P,base,w):
+              j=np.arange(G)[None,:]; ww=np.broadcast_to(w[:,None],z.shape)
+              out={}
+              for L in [1,3,5,15]:
+                  ok=(z>0)&(grid[None,:]+L<=1320)
+                  prob=P[j,z,L]; ref=np.broadcast_to(base[None,:,L],z.shape)
+                  obs=y[L]
+                  e=ww[ok]
+                  out[str(L)]={'n_decisions':int(ok.sum()),'observed':wmean(obs[ok],e),'predicted':wmean(prob[ok],e),'brier':wmean((prob[ok]-obs[ok])**2,e),'clock_only_brier':wmean((ref[ok]-obs[ok])**2,e)}
+              return out
+          domains={'adult':adult,'adult_2011_2012':adult&(cycles==2011),'adult_2013_2014':adult&(cycles==2013)}
+          configs=[]; calibrations=[]
+          definitions=[(4,'SCSSL_zero_and_MIMS_lt_10.558'),(3,'MIMS_lt_5'),(0,'SCSSL_zero'),(1,'SCRF_zero'),(2,'MIMS_lt_10.558')]
+          for k,definition in definitions:
+              print('Definition',definition,flush=True)
+              a=np.concatenate([people[i][1][:4,k,:] for i in adultids])
+              av=np.concatenate([people[i][1][:4,5,:] for i in adultids])
+              b=np.concatenate([people[i][1][4:,k,:] for i in adultids])
+              bv=np.concatenate([people[i][1][4:,5,:] for i in adultids])
+              tz=feature(a,av);ez=feature(b,bv)
+              ty=targets(a);ey=targets(b)
+              del a,av,b,bv
+              # Primary cost-free comparisons for 1,2,3,5,10,15 caps.
+              # Cost sensitivity for the main definition, not a measured burden.
+              options=[(B,0.) for B in [1,2,3,5,10,15]]
+              if k==4:options +=[(B,c) for B in [3,5] for c in [.5,1.]]
+              saved={(B,c):{'adaptive':np.zeros((len(test_owner),4),dtype=np.int8),'fixed_duration':np.zeros((len(test_owner),4),dtype=np.int8),'adaptive_freq':np.zeros((len(test_owner),16),dtype=np.int8),'fixed_freq':np.zeros((len(test_owner),16),dtype=np.int8),'choices':{}} for B,c in options}
+              for cycle in [2011,2013]:
+                  tr=train_cycle!=cycle;te=test_cycle==cycle
+                  z=tz[tr]; y=ty[:,tr]; w=tw[tr]
+                  zz=ez[te]; yy=ey[:,te]
+                  P,dist,base=fit(z,y,w)
+                  ew=weights[test_owner[te]]/test_counts[test_owner[te]]
+                  calibrations.append({'definition':definition,'test_cycle':cycle,'metrics':calibration(zz,yy,P,base,ew)})
+                  for B,cost in options:
+                      print('Policy',definition,cycle,B,cost,flush=True)
+                      ad,ad_value=adaptive_dp(P,dist,B,cost)
+                      adtest,afreq=replay(zz,yy,ad,B)
+                      # Rank all constant-duration candidates by the shared fitted DP objective,
+                      # then choose among the three highest using training-only replay.
+                      candidates=[]
+                      for seq in fixed_candidates(B):
+                          action,value=fixed_dp(P,dist,seq,cost)
+                          candidates.append((value,seq,action))
+                      top=sorted(candidates,key=lambda x:(x[0],x[1]),reverse=True)[:3]
+                      scored=[]
+                      for value,seq,action in top:
+                          q,_=replay(z,y,action,B,seq)
+                          utility=wmean(q[:,0]-cost*q[:,1],w)
+                          scored.append((utility,value,seq,action))
+                      best=max(scored,key=lambda x:(x[0],x[1],x[2]))
+                      utility,value,seq,action=best
+                      ft,ffreq=replay(zz,yy,action,B,seq)
+                      dest=saved[(B,cost)]
+                      dest['adaptive'][te]=adtest
+                      dest['fixed_duration'][te]=ft
+                      dest['adaptive_freq'][te]=afreq
+                      dest['fixed_freq'][te]=ffreq
+                      dest['choices'][str(cycle)]={'fixed_sequence':list(seq),'fixed_training_utility':utility,'fixed_dp_value':value,'adaptive_dp_value':ad_value,'top_fixed_candidates':[{'sequence':list(s),'dp_value':v,'training_utility':u} for u,v,s,_ in scored]}
+                      del ad,top,candidates,scored
+                  del z,y,zz,yy
+              for B,cost in options:
+                  dest=saved[(B,cost)]
+                  policies={method:pack(dest[method]) for method in ['adaptive','fixed_duration']}
+                  entry={'definition':definition,'budget':B,'cost':cost,'choices':dest['choices'],'domains':{}}
+                  for dom,mask in domains.items():
+                      result={}
+                      for method,p in policies.items():
+                          result[method]={key:estimate(x,mask) for key,x in p.items()}
+                          result[method]['utility']=estimate(p['matched']-cost*p['prompts'],mask)
+                      aa=policies['adaptive']; ff=policies['fixed_duration']
+                      result['difference']={key:estimate(aa[key]-ff[key],mask) for key in aa}
+                      result['difference']['utility']=estimate((aa['matched']-cost*aa['prompts'])-(ff['matched']-cost*ff['prompts']),mask)
+                      entry['domains'][dom]=result
+                  freq=[]
+                  for L in range(1,16):
+                      freq.append({'minutes':L,'adaptive_prompts_per_day':estimate(aggregate(dest['adaptive_freq'][:,L]),adult)['mean'],'fixed_prompts_per_day':estimate(aggregate(dest['fixed_freq'][:,L]),adult)['mean']})
+                  entry['duration_distribution']=freq
+                  configs.append(entry)
+                  print(json.dumps({'definition':definition,'budget':B,'cost':cost,'adult':entry['domains']['adult'],'fixed_sequences':entry['choices'],'duration_distribution':freq}),flush=True)
+              del tz,ez,ty,ey,saved
+          output={'n':N,'adult_n':int(adult.sum()),'adult_test_person_days':len(test_owner),'configs':configs,'calibration':calibrations,'limitations':'Historical replay, not interventions. All models use identical 5-minute candidate grid, 30-minute end-to-start gap, maximum 15 scheduled minutes and same maximum prompt budget; actual scheduled time and prompts may differ. Conditional probabilities estimated from preceding 30 minutes and last 10 minute run length with training-cycle smoothing. Future state value uses time-specific marginal state distribution, an approximate dynamic program, not true behavioral transition model. Fixed comparator selected from predetermined duration sequences via other-cycle training only; not exhaustive over all mixed fixed sequences. Future outcomes used only for scoring, never to update decisions. MIMS/steps and awake status may be offline-derived; real-time availability unverified. Low activity is not free time or exercise willingness. MEC weights uncorrected for valid-day selection; conditional design-based variance, normal CI, no multiplicity adjustment. Hypothetical prompt penalties are not measured costs.'}
+          pathlib.Path('results/summary.json').write_text(json.dumps(output,indent=2))
+          print('RESULT_JSON_BEGIN')
+          compact=[]
+          for e in configs:
+              compact.append({'definition':e['definition'],'budget':e['budget'],'cost':e['cost'],'choices':{c:v['fixed_sequence'] for c,v in e['choices'].items()},'domains':{dom:{m:{k:v for k,v in r.items() if k in ['matched','prompts','scheduled','full','at_least_10','failed_prompts','utility']} for m,r in x.items()} for dom,x in e['domains'].items()},'duration_distribution':e['duration_distribution']})
+          print(json.dumps({'n':N,'adult_n':int(adult.sum()),'adult_test_person_days':len(test_owner),'configs':compact,'calibration':calibrations,'limitations':output['limitations']}))
+          print('RESULT_JSON_END')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nhanes-adaptive-duration
+          path: results/
