@@ -130,7 +130,7 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
     for m in mn.index:
      t=day+int(m)*M
      if ((iv.st<=t)&(iv.en>t)).any():logged+=int(mn.loc[m,'hr']>vt1)
-   dayrows.append(dict(person=person,session=s,day=day,steps=float(row.steps),dose=above,dose2=above2,awake=awake_dose,hr_minutes=len(mn),cgm_bins=len(gg),cv=100*float(gg.std(ddof=1)/gg.mean()),mean=float(gg.mean()),carbs=carbs,mealcount=len(mm),weekend=int(day.weekday()>=5),activity_minutes=mins,nonwalk_minutes=nonwalk if ac else np.nan,logged_dose=logged if ac else np.nan))
+   dayrows.append(dict(person=person,session=s,day=day,steps=float(row.steps),dose=above,dose2=above2,awake=awake_dose,hr_minutes=len(mn),cgm_bins=len(gg),cv=100*float(gg.std(ddof=1)/gg.mean()),mean=float(gg.mean()),carbs=carbs,mealcount=len(mm),weekend=int(day.weekday()>=5),activity_minutes=mins,nonwalk_minutes=nonwalk if ac else np.nan,logged_dose=logged if ac else np.nan,observed_vt1=int((mn.hr>vt1).sum()),observed_vt2=int((mn.hr>vt2).sum()),dose_minus5=float((mn.hr>vt1-5).mean()*1440),dose_plus5=float((mn.hr>vt1+5).mean()*1440)))
    daudit.append('included')
  except Exception as e:daudit.append('session '+type(e).__name__+': '+str(e)[:100])
 print('R12 STEPS SCHEMAS:',json.dumps([list(x) for x in sorted(schemas)]))
@@ -234,6 +234,78 @@ if pq.person.nunique()>=15:
 if results:
  t=pd.DataFrame(results);t['holm_all']=multipletests(t.p,method='holm')[1]
  t.to_csv(out/'daily_threshold_r12.csv',index=False);print('R12 MODELS:');print(t.to_string(index=False))
+
+# Round 13: robustness of within-person step/threshold discordance, not criterion validity.
+# Prespecified here for subsequent exploratory check; arbitrary cutoffs are not health guidelines.
+r13=[]
+for label,data,dose in [
+ ('base',dd,'dose'),('observed_minutes',dd,'observed_vt1'),
+ ('coverage_95pct',dd[dd.hr_minutes>=.95*1440],'dose'),
+ ('daytime',dd,'awake'),('VT1_minus_5bpm',dd,'dose_minus5'),
+ ('VT1_plus_5bpm',dd,'dose_plus5'),('no_logged_nonwalking',dd[dd.nonwalk_minutes==0],'dose')]:
+ for tol,cap in [(0.05,500),(0.10,1000),(0.15,1500)]:
+  pp=[]
+  for person,q in data.dropna(subset=[dose]).groupby('person'):
+   vals=q.to_dict('records')
+   for i in range(len(vals)):
+    for j in range(i):
+     a,b=vals[i],vals[j]
+     if a['session']!=b['session']:continue
+     gap=abs(a['steps']-b['steps'])
+     if gap>cap or gap>tol*(a['steps']+b['steps'])/2:continue
+     d=abs(a[dose]-b[dose])
+     pp.append(dict(person=person,gap=d,large=float(d>=30),stepgap=gap))
+  if pp:
+   pp=pd.DataFrame(pp);z=pp.groupby('person')[['gap','large','stepgap']].mean()
+   m,l,u=ci_mean(z.gap);pr,pl,pu=ci_mean(z.large)
+   r13.append(dict(spec=label,tolerance=tol,pairs=len(pp),people=len(z),mean_gap=m,lo=l,hi=u,large_gap=pr,large_lo=pl,large_hi=pu,step_gap=z.stepgap.mean()))
+if r13:
+ t13=pd.DataFrame(r13);t13.to_csv(out/'daily_discordance_r13.csv',index=False);print('R13 MATCHED ROBUSTNESS:');print(t13.to_string(index=False))
+# Directional disagreement for substantially different step days, within session.
+# Ties reported separately; each participant contributes equally.
+order=[]
+for person,q in dd.groupby('person'):
+ vals=q.to_dict('records')
+ for i in range(len(vals)):
+  for j in range(i):
+   a,b=vals[i],vals[j]
+   if a['session']!=b['session']:continue
+   sd=a['steps']-b['steps'];hd=a['dose']-b['dose']
+   if abs(sd)<2000 or abs(sd)<.2*(a['steps']+b['steps'])/2:continue
+   order.append(dict(person=person,reverse=float(sd*hd<0),tie=float(hd==0),reverse10=float(sd*hd<0 and abs(hd)>=10),reverse30=float(sd*hd<0 and abs(hd)>=30)))
+if order:
+ o=pd.DataFrame(order);z=o.groupby('person').mean(numeric_only=True)
+ print('R13 ORDER:',json.dumps({'people':len(z),'pairs':len(o),'rates':{c:ci_mean(z[c]) for c in z}}))
+# How often does a day meet an illustrative step cutoff but not HR-exposure cutoff, or vice versa?
+# These are not equivalent constructs; do not label false positives or false negatives.
+ct=[]
+for step in (7000,8000,10000,12000):
+ for minutes in (10,20,30):
+  q=dd.copy();a=q.steps>=step;b=q.dose>=minutes
+  q['highstep_lowhr']=(a&~b).astype(float);q['lowstep_highhr']=(~a&b).astype(float)
+  q['both']=(a&b).astype(float);q['neither']=(~a&~b).astype(float)
+  z=q.groupby('person')[['highstep_lowhr','lowstep_highhr','both','neither']].mean()
+  z['discordance']=z.highstep_lowhr+z.lowstep_highhr
+  for c in z:
+   m,l,u=ci_mean(z[c]);ct.append(dict(step_cutoff=step,minutes_cutoff=minutes,metric=c,estimate=m,lo=l,hi=u,people=len(z),days=len(q)))
+ct=pd.DataFrame(ct);ct.to_csv(out/'daily_cutoff_sensitivity_r13.csv',index=False)
+print('R13 CUTOFFS:');print(ct[ct.metric=='discordance'].to_string(index=False))
+# Within-day contribution of logged nonwalking activity: observational, not mechanism.
+q=dd.dropna(subset=['nonwalk60']).copy()
+fit13=[]
+for x in ('nonwalk60','activity60'):
+ cs=['steps_k','weekend','hrcov']
+ q2=q.copy()
+ if x=='nonwalk60':
+  q2['walk60']=(q2.activity_minutes-q2.nonwalk_minutes)/60
+  cs+=['walk60']
+ q2=q2.dropna(subset=['dose',x]+cs);q2=q2[q2.groupby('person').person.transform('size')>=2]
+ if q2.person.nunique()<15:continue
+ fit=smf.ols('dose ~ '+x+' + '+' + '.join(cs)+' + C(person)',q2).fit(cov_type='cluster',cov_kwds={'groups':q2.person},use_t=True)
+ l,u=fit.conf_int().loc[x];fit13.append(dict(predictor=x,n=q2.person.nunique(),days=len(q2),coef=fit.params[x],lo=l,hi=u,p=fit.pvalues[x]))
+if fit13:
+ t=pd.DataFrame(fit13);t['holm']=multipletests(t.p,method='holm')[1];t.to_csv(out/'daily_activity_context_r13.csv',index=False);print('R13 ACTIVITY CONTEXT:');print(t.to_string(index=False))
+
 # Public artifact aggregate only.
 sys.exit(0)
 
