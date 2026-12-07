@@ -201,21 +201,35 @@ def acc_day_features(f,s,day):
    return {'acc__coverage':float(good.mean()),'acc__log_rms_mean':float(np.log1p(mv.mean())),'acc__log_rms_p90':float(np.log1p(np.quantile(mv,.9))),'acc__log_rms_median':float(np.log1p(np.median(mv))),'acc__rms_cv':float(mv.std()/max(mv.mean(),1e-9)),'acc__log_jerk_mean':float(np.log1p(jk.mean())),'acc__daytime_rms':float(np.log1p(np.nanmean(z[4320:16560,0]))),'acc__night_rms':float(np.log1p(np.nanmean(z[:4320,0])))}
  except Exception as e:r15audit['ACC '+type(e).__name__]+=1;return {}
 def hrv_features(hh):
- # Adjacent normal-like intervals after QRS quality filtering. Not diagnostic HRV.
- ret={};tmp=hh.copy();tmp['bin']=(tmp.q//300000).astype(int)
- for name,part in [('night_clock',tmp[tmp.q<21600000]),('all_day',tmp)]:
-  rr=[]
-  for _,z in part.groupby('bin'):
-   r=z.rr.to_numpy(float);q=z.q.to_numpy(float)
-   if r.sum()<270000 or r.sum()>315000 or len(r)<120:continue
-   adjacent=np.abs(np.diff(q)-r[1:])<=3
-   if adjacent.mean()<.95:continue
-   dr=np.diff(r)[adjacent]
-   if len(dr)<100:continue
-   rr.append((np.sqrt(np.mean(dr**2)),np.std(r,ddof=1),np.mean(r)))
-  if len(rr)>= (12 if name=='night_clock' else 48):
-   a=np.array(rr);ret['hrv__'+name+'_lnrmssd']=float(np.log1p(np.median(a[:,0])));ret['hrv__'+name+'_lnsdnn']=float(np.log1p(np.median(a[:,1])));ret['hrv__'+name+'_rr_median']=float(np.median(a[:,2]))
-  ret['hrv__'+name+'_valid_windows']=len(rr)
+ # QRS timestamps at 1 kHz; empirically verify whether stored RR labels leading or trailing beat.
+ # Use actual QRS differences, require matching stored RR, exclude rejected gaps.
+ ret={};tmp=hh.sort_values('q').copy()
+ q=tmp.q.to_numpy(float);r=tmp.rr.to_numpy(float);d=np.diff(q)
+ if len(d)<100:return ret
+ prev=float(np.mean(np.abs(d-r[:-1])<=10));nxt=float(np.mean(np.abs(d-r[1:])<=10))
+ ret['hrv__rr_prev_agreement']=prev;ret['hrv__rr_next_agreement']=nxt
+ if max(prev,nxt)<.70:r15audit['RR convention insufficient agreement']+=1;return ret
+ r15audit['RR convention '+('previous' if prev>nxt else 'next')]+=1
+ match=np.abs(d-(r[:-1] if prev>nxt else r[1:]))<=10
+ good=match&(d>=273)&(d<=2000)
+ mid=q[1:];bins=(mid//300000).astype(int)
+ for name,cut in [('night_clock',21600000),('all_day',86400000)]:
+  vals=[]
+  for b in np.unique(bins[mid<cut]):
+   ix=np.flatnonzero((bins==b)&(mid<cut))
+   if len(ix)<120:continue
+   ii=ix[good[ix]];dr=d[ii]
+   if len(dr)<120 or dr.sum()<240000 or dr.sum()>305000 or len(ii)/len(ix)<.90:continue
+   contiguous=np.diff(ii)==1
+   dv=np.diff(dr)[contiguous]
+   if len(dv)<100:continue
+   vals.append((np.sqrt(np.mean(dv**2)),np.std(dr,ddof=1),np.mean(dr)))
+  ret['hrv__'+name+'_valid_windows']=len(vals)
+  if len(vals)>=(12 if name=='night_clock' else 48):
+   a=np.array(vals)
+   ret['hrv__'+name+'_lnrmssd']=float(np.log(np.median(a[:,0]))) if np.median(a[:,0])>0 else np.nan
+   ret['hrv__'+name+'_lnsdnn']=float(np.log(np.median(a[:,1]))) if np.median(a[:,1])>0 else np.nan
+   ret['hrv__'+name+'_rr_median']=float(np.median(a[:,2]))
  return ret
 
 # Round 14: quantify simulated observation schedules relative to the dense minute-level HR reference.
@@ -566,6 +580,140 @@ if not ss.empty:
   if len(a) and len(b):targets.append(dict(interval=k,within5=float(a.iloc[0]['mean']),lower=float(a.iloc[0].lo),discordance=float(b.iloc[0]['mean']),upper=float(b.iloc[0].hi),meets=bool(a.iloc[0].lo>=.9 and b.iloc[0].hi<=.05)))
  print('R14 DESIGN TARGETS:',json.dumps(targets))
 else:print('R14 NO SAMPLING RECORDS')
+
+
+# R17: focused, theory-based within-person analysis, exploratory not preregistered.
+# The official questionnaire codebook identifies physical and mental scores as 1-5.
+# "Objective" physical rating remains a self-report; sport objective code 3 is competition.
+print('R17 AUDIT:',json.dumps(r15audit))
+print('R17 HRV QC:')
+hv=[v for v in dd if v.startswith('hrv__')]
+if hv:print(dd[hv].describe().to_string())
+d17=dd.copy()
+for nm in ('physical_load_objective','physical_load_subjective','mental_load','sleep_quality','sport_activity_today','sport_load_objective','sport_load_subjective','physical_pain','illness_symptoms','digestive_issues'):
+ col='question__'+nm
+ d17[nm]=pd.to_numeric(d17[col],errors='coerce') if col in d17 else np.nan
+ hi=5 if nm in ('physical_load_objective','physical_load_subjective','mental_load','sleep_quality') else (3 if nm.startswith('sport_load_') else 1)
+ lo=1 if hi>1 else 0
+ d17.loc[~d17[nm].between(lo,hi),nm]=np.nan
+ print('R17 RATING:',nm,json.dumps({str(k):int(v) for k,v in d17[nm].value_counts().sort_index().items()}))
+d17['logdose']=np.log1p(d17.dose)
+d17['logsteps']=np.log1p(d17.steps)
+d17['logactivity']=np.log1p(d17.activity_minutes)
+d17['sleepdur']=pd.to_numeric(d17.get('sleep__duration_minutes',np.nan),errors='coerce')
+d17.loc[~d17.sleepdur.between(60,960),'sleepdur']=np.nan
+d17['acc']=d17.get('acc__log_rms_mean',np.nan)
+d17['hrmean']=d17.get('hr__mean',np.nan)
+d17['nightHR']=d17.get('hr__night_clock_mean',np.nan)
+d17['nightHRV']=d17.get('hrv__night_clock_lnrmssd',np.nan)
+d17['calories']=pd.to_numeric(d17.get('nutrition__calories',np.nan),errors='coerce')
+d17['physical_rating_gap']=d17.physical_load_subjective-d17.physical_load_objective
+d17['sport_hardness']=d17.sport_load_subjective
+d17['sport_high']=np.where(d17.sport_load_objective.isin([1,2]),(d17.sport_load_objective==2).astype(float),np.nan)
+d17['sport_race']=np.where(d17.sport_load_objective.notna(),(d17.sport_load_objective==3).astype(float),np.nan)
+d17['logcarbs']=np.log1p(d17.carbs)
+d17['logcalories']=np.log1p(d17.calories.where(d17.calories>=0))
+# Day alignment: sleep file is indexed by waking date per official documentation.
+future=d17[['person','session','day','logactivity','logdose','physical_load_subjective','mental_load','sleep_quality','nightHR','nightHRV','cv','sport_activity_today']].copy()
+future['day']=future.day-pd.Timedelta(days=1)
+future=future.rename(columns={v:'next_'+v for v in future if v not in ('person','session','day')})
+lag17=d17.merge(future,on=['person','session','day'],how='inner',validate='one_to_one')
+print('R17 SAMPLES:',json.dumps({'days':len(d17),'people':d17.person.nunique(),'consecutive_pairs':len(lag17),'paired_people':lag17.person.nunique()}))
+# Descriptive agreement: neither source is a gold standard. No inference from silence in logs.
+qa=d17.dropna(subset=['sport_activity_today']).copy()
+qa['log_present']=(qa.activity_minutes>0).astype(int)
+qa['both']=((qa.sport_activity_today==1)&(qa.log_present==1)).astype(float)
+qa['question_only']=((qa.sport_activity_today==1)&(qa.log_present==0)).astype(float)
+qa['log_only']=((qa.sport_activity_today==0)&(qa.log_present==1)).astype(float)
+qa['neither']=((qa.sport_activity_today==0)&(qa.log_present==0)).astype(float)
+a17=qa.groupby('person')[['both','question_only','log_only','neither']].mean()
+print('R17 LOG AGREEMENT:',json.dumps({'days':len(qa),'people':len(a17),'rates':{v:ci_mean(a17[v]) for v in a17}}))
+gap=d17.dropna(subset=['physical_rating_gap']).copy()
+if len(gap):
+ gap['positive']=(gap.physical_rating_gap>0).astype(float);gap['negative']=(gap.physical_rating_gap<0).astype(float);gap['equal']=(gap.physical_rating_gap==0).astype(float);gap['absolute']=gap.physical_rating_gap.abs()
+ z=gap.groupby('person')[['positive','negative','equal','absolute']].mean()
+ print('R17 RATING AGREEMENT:',json.dumps({'days':len(gap),'people':len(z),'rates':{v:ci_mean(z[v]) for v in z}}))
+# A priori contrast families for this exploratory round:
+# (A) internal vs external correlates of two self-reported daily physical load ratings;
+# (B) mental load conditional on motion and cardiac exposure; (C) day-to-next-day association.
+# Each tested continuous predictor scaled by pooled within-person SD; rating outcome stays in original units.
+specs=[
+ ('A','physical_load_objective','acc',['logdose','logactivity','weekend'],'day'),
+ ('A','physical_load_objective','logdose',['acc','logactivity','weekend'],'day'),
+ ('A','physical_load_subjective','acc',['logdose','logactivity','weekend'],'day'),
+ ('A','physical_load_subjective','logdose',['acc','logactivity','weekend'],'day'),
+ ('B','physical_load_subjective','mental_load',['physical_load_objective','acc','logdose','logactivity','sleepdur','weekend'],'day'),
+ ('B','physical_load_subjective','sleepdur',['physical_load_objective','acc','logdose','logactivity','mental_load','weekend'],'day'),
+ ('B','physical_rating_gap','mental_load',['acc','logdose','logactivity','sleepdur','weekend'],'day'),
+ ('B','sleep_quality','sleepdur',['mental_load','weekend'],'day'),
+ ('B','sleep_quality','nightHR',['sleepdur','mental_load','weekend'],'day'),
+ ('B','sleep_quality','nightHRV',['sleepdur','nightHR','mental_load','weekend'],'day'),
+ ('B','sport_hardness','logdose',['acc','logactivity','sport_high','weekend'],'sport'),
+ ('B','sport_hardness','mental_load',['acc','logdose','logactivity','sport_high','weekend'],'sport'),
+ ('C','next_logactivity','mental_load',['logactivity','acc','logdose','sleepdur','weekend'],'lag'),
+ ('C','next_logactivity','physical_rating_gap',['logactivity','acc','logdose','sleepdur','weekend'],'lag'),
+ ('C','next_logdose','mental_load',['logdose','logactivity','acc','sleepdur','weekend'],'lag'),
+ ('C','next_logactivity','sleep_quality',['logactivity','acc','logdose','mental_load','sleepdur','weekend'],'lag'),
+ ('C','next_nightHRV','logdose',['nightHRV','nightHR','acc','logactivity','mental_load','sleepdur','weekend'],'lag'),
+ ('C','next_nightHR','logdose',['nightHR','acc','logactivity','mental_load','sleepdur','weekend'],'lag'),
+ ('C','next_cv','mental_load',['cv','logdose','acc','logcarbs','sleepdur','weekend'],'lag'),
+ ('C','next_cv','sleepdur',['cv','logdose','acc','logcarbs','mental_load','weekend'],'lag'),
+ ('C','next_cv','nightHRV',['cv','logdose','acc','logcarbs','sleepdur','weekend'],'lag')]
+r17=[]
+def model17(data,block,y,x,controls,tag='primary',group='person',equal=False,wild=False):
+ cols=list(dict.fromkeys([y,x]+controls));z=data.dropna(subset=cols).copy()
+ z=z[z.groupby(group)[group].transform('size')>=2].copy()
+ if z.person.nunique()<15 or len(z)<z[group].nunique()+len(cols)+12:return
+ for v in [x]+controls:
+  z[v+'_w']=z[v]-z.groupby(group)[v].transform('mean')
+ scale=float(np.sqrt(np.mean(z[x+'_w']**2)))
+ if not np.isfinite(scale) or scale<=1e-9:return
+ z['main_x']=z[x+'_w']/scale
+ yv=z[y].to_numpy(float)
+ Z=pd.get_dummies(z[group],dtype=float).to_numpy()
+ Z=np.column_stack([Z]+[z[v+'_w'].to_numpy() for v in controls])
+ w=1/z.groupby('person').person.transform('size').to_numpy() if equal else np.ones(len(z))
+ _,rr,piv=qr(Z*np.sqrt(w[:,None]),mode='economic',pivoting=True)
+ diag=np.abs(np.diag(rr));rank=int((diag>np.finfo(float).eps*max(Z.shape)*diag[0]).sum())
+ Z=Z[:,sorted(piv[:rank])]
+ X=np.column_stack([Z,z.main_x.to_numpy()]);G=z.person.to_numpy()
+ if np.linalg.matrix_rank(X)<X.shape[1] or len(z)-X.shape[1]<10:return
+ fit=sm.WLS(yv,X,weights=w).fit(cov_type='cluster',cov_kwds={'groups':G},use_t=True)
+ l,u=fit.conf_int()[-1]
+ row=dict(family=block,outcome=y,predictor=x,spec=tag,n=z.person.nunique(),days=len(z),scale=scale,coef=float(fit.params[-1]),lo=float(l),hi=float(u),p=float(fit.pvalues[-1]))
+ if wild:
+  # Restricted wild cluster bootstrap, Rademacher weights; only for unweighted primary fits.
+  base=sm.OLS(yv,Z).fit();groups=np.unique(G);ix=[np.flatnonzero(G==p) for p in groups]
+  pinv=np.linalg.pinv(X);bread=np.linalg.pinv(X.T@X);n,k=X.shape;ng=len(ix);factor=ng/(ng-1)*(n-1)/(n-k)
+  def tstat(y0):
+   beta=pinv@y0;err=y0-X@beta
+   score=np.array([np.sum((X[j]@bread[:,-1])*err[j]) for j in ix])
+   return beta[-1]/np.sqrt(max(factor*np.sum(score**2),1e-18))
+  obs=tstat(yv);draw=[]
+  for _ in range(1999):
+   mult=np.ones(n)
+   for jj,sign in zip(ix,rng.choice([-1.,1.],ng)):mult[jj]=sign
+   draw.append(tstat(base.fittedvalues+base.resid*mult))
+  row['wild_p']=float((1+(np.abs(draw)>=abs(obs)).sum())/(len(draw)+1))
+  loo=[np.linalg.lstsq(X[G!=g],yv[G!=g],rcond=None)[0][-1] for g in groups]
+  row['loo_same_direction']=float(np.mean(np.sign(loo)==np.sign(row['coef'])))
+ r17.append(row)
+for block,y,x,cs,source in specs:
+ data=lag17 if source=='lag' else d17[d17.sport_load_objective.isin([1,2])] if source=='sport' else d17
+ model17(data,block,y,x,cs,wild=True)
+ model17(data,block,y,x,cs,tag='equal_person',equal=True)
+ model17(data,block,y,x,cs,tag='session_FE',group='session')
+ model17(data[data.hr_minutes>=.90*1440],block,y,x,cs,tag='higher_coverage')
+if r17:
+ t=pd.DataFrame(r17);t['holm_primary']=np.nan;t['holm_wild']=np.nan
+ idx=t.spec=='primary';t.loc[idx,'holm_primary']=multipletests(t.loc[idx,'p'],method='holm')[1]
+ iw=idx&t.wild_p.notna();t.loc[iw,'holm_wild']=multipletests(t.loc[iw,'wild_p'],method='holm')[1]
+ t['holm_all']=multipletests(t.p,method='holm')[1]
+ t.to_csv(out/'r17_within_person.csv',index=False)
+ print('R17 PRIMARY:');print(t[idx].to_string(index=False))
+ print('R17 SENSITIVITY:');print(t[~idx].to_string(index=False))
+else:print('R17 NO ESTIMABLE MODELS')
+sys.exit(0)
 
 # R15 analysis: inventory, next-calendar-day outcomes, group-aware nested validation.
 print('R15 AUDIT:',json.dumps(r15audit))
