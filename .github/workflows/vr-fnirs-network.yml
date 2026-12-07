@@ -67,10 +67,10 @@ jobs:
                           if mode=='global_adjusted':
                               g=v.mean(axis=1); A=np.column_stack([np.ones(len(g)),g])
                               v=v-A@np.linalg.lstsq(A,v,rcond=None)[0]
-                          C=np.corrcoef(v,rowvar=False)
-                          if not np.isfinite(C).all():continue
-                          edges=np.arctanh(np.clip(C[np.triu_indices(22,1)],-.999,.999))
-                          eig=np.maximum(np.linalg.eigvalsh(C),0); q=eig/eig.sum()
+                          corr=np.corrcoef(v,rowvar=False)
+                          if not np.isfinite(corr).all():continue
+                          edges=np.arctanh(np.clip(corr[np.triu_indices(22,1)],-.999,.999))
+                          eig=np.maximum(np.linalg.eigvalsh(corr),0); q=eig/eig.sum()
                           metrics={'mean_abs_connectivity':np.abs(edges).mean(),'edge_dispersion':edges.std(),'effective_rank':np.exp(-np.sum(q*np.log(np.maximum(q,1e-30))))}
                           if mode=='residual':metrics['mean_signed_connectivity']=edges.mean()
                           for metric,value in metrics.items():rows.append(dict(**base,mode=mode,metric=metric,value=value))
