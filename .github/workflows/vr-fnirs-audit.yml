@@ -1,0 +1,89 @@
+name: VR cycling fNIRS audit
+on:
+  push:
+    paths:
+      - '.github/workflows/vr-fnirs-audit.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download pinned dataset
+        run: |
+          curl -fL --retry 3 https://data.nemar.org/nm000996/v2.0.1.zip -o dataset.zip
+          unzip -q dataset.zip -d data
+          find data -name '*.snirf' | wc -l
+      - name: Install analysis dependencies
+        run: pip install numpy pandas scipy h5py statsmodels
+      - name: Audit and exploratory response analysis
+        run: |
+          mkdir -p results
+          python - <<'PY'
+          import pathlib, numpy as np, pandas as pd, h5py
+          from scipy.signal import butter, sosfiltfilt
+          import statsmodels.formula.api as smf
+          from statsmodels.stats.multitest import multipletests
+          rows=[]
+          for p in pathlib.Path('data').rglob('*_nirs.snirf'):
+              e=pd.read_csv(str(p).replace('_nirs.snirf','_events.tsv'),sep='\t')
+              with h5py.File(p) as f:
+                  d=f['nirs/data1']
+                  t=np.asarray(d['time']).ravel()
+                  y=np.asarray(d['dataTimeSeries'])
+                  assert y.shape==(len(t),44), (p,y.shape,t.shape)
+                  assert np.isfinite(y).all()
+              fs=1/np.median(np.diff(t))
+              y=sosfiltfilt(butter(2,[.01,.2],fs=fs,btype='bandpass',output='sos'),y,axis=0)
+              # Match Hb species by SNIRF measurement metadata, not assumed column order.
+              with h5py.File(p) as f:
+                  d=f['nirs/data1']
+                  labels=[]
+                  for j in range(1,45):
+                      v=d[f'measurementList{j}/dataTypeLabel'][()]
+                      labels.append(v.decode() if isinstance(v,bytes) else str(v))
+              subject,session=p.name.split('_')[:2]
+              grid=np.arange(-2,7,.1)
+              for species in ['HbO','HbR']:
+                  idx=[j for j,v in enumerate(labels) if v.lower()==species.lower()]
+                  assert len(idx)==22, labels
+                  signal=np.median(y[:,idx],axis=1)
+                  curves={}
+                  for condition,g in e.groupby('trial_type'):
+                      epochs=[]
+                      for onset in g.onset:
+                          if onset+grid[0]<t[0] or onset+grid[-1]>t[-1]: continue
+                          a=np.interp(onset+grid,t,signal)
+                          epochs.append(a-a[grid<0].mean())
+                      if not epochs: continue
+                      curves[condition]=np.mean(epochs,axis=0)
+                  if set(curves)!={'congruent','incongruent'}: continue
+                  a=curves['incongruent']-curves['congruent']
+                  window=(grid>=2)&(grid<=6)
+                  rows.append(dict(subject=subject,session=session,group=subject.split('-')[1].rstrip('0123456789'),species=species,n_trials=len(e),contrast_mean=a[window].mean(),contrast_late=a[(grid>=5)&(grid<=6)].mean(),contrast_early=a[(grid>=2)&(grid<=3)].mean()))
+          df=pd.DataFrame(rows)
+          assert not df.empty
+          df.to_csv('results/session_features.csv',index=False)
+          print(df.groupby(['group','session','species']).size())
+          out=[]
+          for sensitivity in [False,True]:
+              z=df[~df.subject.isin(['sub-control09','sub-vr13','sub-control03','sub-traditional07','sub-traditional06'])] if sensitivity else df
+              for species,g in z.groupby('species'):
+                  for metric in ['contrast_mean','contrast_late','contrast_early']:
+                      w=g.pivot(index=['subject','group'],columns='session',values=metric).dropna().reset_index().rename(columns={'ses-pre':'pre','ses-post':'post'})
+                      m=smf.ols("post ~ pre + C(group, Treatment(reference='traditional'))",w).fit(cov_type='HC3',use_t=True)
+                      k="C(group, Treatment(reference='traditional'))[T.vr]"
+                      ci=m.conf_int().loc[k]
+                      out.append(dict(sensitivity=sensitivity,species=species,metric=metric,n=len(w),estimate=m.params[k],p=m.pvalues[k],low=ci.iloc[0],high=ci.iloc[1]))
+          o=pd.DataFrame(out)
+          o['holm_p']=o.groupby('sensitivity')['p'].transform(lambda p:multipletests(p,method='holm')[1])
+          o.to_csv('results/exploratory_ancova.csv',index=False)
+          print(o.to_string(index=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vr-fnirs-audit
+          path: results/
