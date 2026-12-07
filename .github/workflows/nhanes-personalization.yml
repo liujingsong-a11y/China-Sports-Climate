@@ -1,0 +1,204 @@
+name: NHANES personalization boundary
+on:
+  push:
+    branches: [nhanes-window-pilot]
+    paths: ['.github/workflows/nhanes-personalization.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas
+      - name: Download public data
+        run: |
+          mkdir data
+          for v in scsslsteps scrfsteps PAXPREDM PAXFLGSM; do
+            curl -fL --retry 3 "https://physionet.org/files/minute-level-step-count-nhanes/1.0.3/csv/nhanes_1440_${v}.csv.xz" -o "data/${v}.csv.xz"
+          done
+          curl -fL --retry 3 https://physionet.org/files/minute-level-step-count-nhanes/1.0.3/SHA256SUMS.txt -o data/SHA256SUMS.txt
+      - name: Run pilot
+        shell: bash
+        run: |
+          mkdir results
+          python - <<'PY'
+          import numpy as np, pandas as pd, itertools, hashlib, pathlib, json
+          root=pathlib.Path('data')
+          keys=['SEQN','PAXDAYM','PAXDAYWM']
+          mins=[f'min_{i:04d}' for i in range(1,1441)]
+          names=['scsslsteps','scrfsteps','PAXPREDM','PAXFLGSM']
+          manifest={line.split()[-1].lstrip('*').split('/')[-1]:line.split()[0] for line in (root/'SHA256SUMS.txt').read_text().splitlines() if len(line.split())>=2}
+          for v in names:
+              p=root/(v+'.csv.xz')
+              expected=manifest.get('nhanes_1440_'+v+'.csv.xz')
+              # CSV and XPT names differ, so each hash is unique.
+              if expected is None or hashlib.sha256(p.read_bytes()).hexdigest()!=expected:
+                  raise ValueError('Checksum mismatch or missing manifest entry: '+v)
+          people=[]
+          seen=set()
+          pending=[]
+          current=None
+          total_days=0
+          def finish(rows):
+              if not rows: return
+              pid=rows[0][0]
+              if pid in seen: raise ValueError('Subject rows not contiguous')
+              seen.add(pid)
+              rows=sorted(rows,key=lambda r:r[1])
+              if len({r[1] for r in rows})!=len(rows): raise ValueError('Duplicate day')
+              valid=[]
+              for _,day,s1,s2,wear,flag in rows:
+                  if day in [1,9]: continue
+                  ok=(wear==1)&(flag==0)&np.isfinite(s1)&np.isfinite(s2)&(s1>=0)&(s2>=0)
+                  if ok.sum()>=600:
+                      valid.append(np.stack([ok&(s1<=0),ok&(s1<=5),ok&(s2<=0),ok&(s2<=5)]))
+              if len(valid)>=6: people.append((pid,np.stack(valid)))
+          readers=[pd.read_csv(root/(v+'.csv.xz'),usecols=keys+mins,chunksize=256) for v in names]
+          for parts in itertools.zip_longest(*readers):
+              if any(x is None for x in parts): raise ValueError('File length mismatch')
+              k=parts[0][keys].reset_index(drop=True)
+              if any(not k.equals(x[keys].reset_index(drop=True)) for x in parts[1:]):
+                  raise ValueError('Files are not aligned; key-based join required')
+              vals=[p[mins].to_numpy(dtype=np.float32) for p in parts[:3]]
+              raw=parts[3][mins]
+              # Boolean flags may be read as strings, bool or missing.
+              flag=raw.replace({'TRUE':1,'FALSE':0,True:1,False:0}).to_numpy(dtype=np.float32)
+              for i,(pid,day,weekday) in enumerate(k.itertuples(index=False,name=None)):
+                  pid=int(pid)
+                  if current is not None and pid!=current:
+                      finish(pending); pending=[]
+                  current=pid
+                  pending.append((pid,int(day),vals[0][i].copy(),vals[1][i].copy(),vals[2][i].copy(),flag[i].copy()))
+                  total_days+=1
+          finish(pending)
+          ids=np.array([p[0] for p in people])
+          N=len(ids)
+          assert N>0
+          rng=np.random.default_rng(20261208)
+          folds=np.empty(N,dtype=int)
+          folds[rng.permutation(N)]=np.arange(N)%5
+          fixed=np.array([480,780,1080])
+          blocks=[(420,660),(660,900),(900,1320)]
+          def smooth(x,r=15):
+              padded=np.pad(x,((0,0),(r,r)),mode='edge')
+              cs=np.concatenate([np.zeros((len(x),1)),np.cumsum(padded,axis=1)],axis=1)
+              return (cs[:,2*r+1:]-cs[:,:-(2*r+1)])/(2*r+1)
+          def select(scores,L,reference=None):
+              # Resolve tied maxima by nearest reference (population optimum or block midpoint).
+              idx=[]
+              for b,(lo,hi) in enumerate(blocks):
+                  r=np.arange(lo,hi-L+1)
+                  v=scores[:,r]
+                  mx=v.max(axis=1,keepdims=True)
+                  target=(lo+hi-L)//2 if reference is None else reference[:,b,None]
+                  dist=np.abs(r[None,:]-target)
+                  idx.append(r[np.argmin(np.where(np.isclose(v,mx,rtol=0,atol=1e-10),dist,1e9),axis=1)])
+              return np.stack(idx,axis=1)
+          def ci(d,boot=False):
+              if boot:
+                  r=np.random.default_rng(20261208)
+                  z=np.array([r.choice(d,len(d),replace=True).mean() for _ in range(1000)])
+                  return np.quantile(z,[.025,.975]).tolist()
+              m=d.mean(); e=1.96*d.std(ddof=1)/np.sqrt(len(d)) if len(d)>1 else 0
+              return [float(m-e),float(m+e)]
+          def summarize(hit,full,base=None,boot=False):
+              out={'hit':float(hit.mean()),'full':float(full.mean())}
+              if base is not None:
+                  d=hit-base
+                  out.update(delta_hit=float(d.mean()),ci95=ci(d,boot))
+              return out
+          summaries=[]
+          subgroup=[]
+          for k,(alg,t) in enumerate([('scsslsteps',0),('scsslsteps',5),('scrfsteps',0),('scrfsteps',5)]):
+              for L in ([3,5,10,15] if t==0 else [5]):
+                  print('Running',alg,t,L,flush=True)
+                  arr=[np.lib.stride_tricks.sliding_window_view(p[1][:,k,:],L,axis=1).all(axis=-1) for p in people]
+                  T=np.stack([a[:4] for a in arr])
+                  # Identical held-out test days for every training length and method.
+                  test=[a[4:] for a in arr]
+                  testN=sum(map(len,test))
+                  def eval_idx(idx):
+                      out=np.array([[a[:,ix].mean(),a[:,ix].all(axis=1).mean()] for a,ix in zip(test,idx)])
+                      return out[:,0],out[:,1]
+                  # Regularity: mean pairwise Jaccard across the four training days, restricted to candidate blocks.
+                  zone=np.concatenate([np.arange(lo,hi-L+1) for lo,hi in blocks])
+                  pairs=[]
+                  for a,b in itertools.combinations(range(4),2):
+                      x=T[:,a,zone]; y=T[:,b,zone]
+                      u=(x|y).sum(axis=1)
+                      pairs.append(np.divide((x&y).sum(axis=1),u,out=np.zeros(N),where=u>0))
+                  reg=np.mean(pairs,axis=0)
+                  cuts=np.quantile(reg,[.25,.5,.75])
+                  quart=np.digitize(reg,cuts,right=True)
+                  baseavailability=T[:,:,zone].mean(axis=(1,2))
+                  fixedHit,fixedFull=eval_idx(np.tile(fixed,(N,1)))
+                  # A prospective trigger uses only the preceding five valid low-step minutes.
+                  # The following L minutes are scored after the trigger, never used to choose it.
+                  dyn=[]; oracle=[]; triggers=[]
+                  for (pid,g),a in zip(people,test):
+                      daily=[]; upper=[]; tr=[]
+                      for low,m in zip(g[4:,k,:],a):
+                          past=np.lib.stride_tricks.sliding_window_view(low,5).all(axis=-1)
+                          dh=[]; oh=[]; th=[]
+                          for lo,hi in blocks:
+                              r=np.arange(lo+5,hi-L+1)
+                              candidates=r[past[r-5]]
+                              th.append(bool(len(candidates)))
+                              dh.append(bool(len(candidates) and m[candidates[0]]))
+                              oh.append(bool(m[lo:hi-L+1].any()))
+                          daily.append(dh); upper.append(oh); tr.append(th)
+                      d=np.array(daily); o=np.array(upper)
+                      dyn.append([d.mean(),d.all(axis=1).mean()])
+                      oracle.append([o.mean(),o.all(axis=1).mean()])
+                      triggers.append(np.mean(tr))
+                  dyn=np.array(dyn); oracle=np.array(oracle)
+                  entry={'algorithm':alg,'threshold':t,'window_minutes':L,'n':N,'test_person_days':testN,'regularity_quartile_cutpoints':cuts.tolist(),'fixed':summarize(fixedHit,fixedFull),'dynamic':summarize(dyn[:,0],dyn[:,1]),'dynamic_trigger_rate':float(np.mean(triggers)),'oracle_upper_bound':summarize(oracle[:,0],oracle[:,1]),'history':[]}
+                  # For each history size, the population prior uses only other subjects' training records.
+                  for h in ([1,2,3,4] if L==5 else [4]):
+                      personal=T[:,:h].mean(axis=1,dtype=np.float32)
+                      pop=np.empty_like(personal)
+                      for f in range(5):
+                          pop[folds==f]=personal[folds!=f].mean(axis=0)
+                      ps=smooth(personal); gs=smooth(pop)
+                      popidx=select(gs,L)
+                      base,bfull=eval_idx(popidx)
+                      result={'history_days':h,'population':summarize(base,bfull),'strategies':{}}
+                      for prior in [0,2,4,8,16]:
+                          score=(h*ps+prior*gs)/(h+prior)
+                          idx=select(score,L,popidx)
+                          hit,full=eval_idx(idx)
+                          key='personal' if prior==0 else 'shrink_'+str(prior)
+                          rr=summarize(hit,full,base,boot=(h==4 and L==5 and t==0))
+                          owntrain=np.take_along_axis(personal,idx,axis=1).mean(axis=1)
+                          poptrain=np.take_along_axis(personal,popidx,axis=1).mean(axis=1)
+                          rr['training_advantage']=float((owntrain-poptrain).mean())
+                          rr['training_to_test_gap']=float(owntrain.mean()-hit.mean())
+                          result['strategies'][key]=rr
+                          if h==4 and L==5:
+                              for q in range(4):
+                                  m=quart==q
+                                  if not m.any():continue
+                                  subgroup.append({'algorithm':alg,'threshold':t,'regularity_quartile':q+1,'strategy':key,'n':int(m.sum()),'regularity_mean':float(reg[m].mean()),'training_window_availability':float(baseavailability[m].mean()),'population_hit':float(base[m].mean()),**summarize(hit[m],full[m],base[m])})
+                      entry['history'].append(result)
+                      if h==4:
+                          entry['dynamic_vs_population']=summarize(dyn[:,0],dyn[:,1],base)
+                          entry['population_vs_fixed']=summarize(base,bfull,fixedHit)
+                  summaries.append(entry)
+                  print(json.dumps({'algorithm':alg,'threshold':t,'L':L,'history4':entry['history'][-1],'dynamic':entry['dynamic'],'oracle':entry['oracle_upper_bound']}),flush=True)
+                  del T,arr,test
+          output={'total_subjects_read':len(seen),'total_days_read':total_days,'eligible_n':N,'configs':summaries,'regularity_subgroups':subgroup,'limitations':'Unweighted exploratory results; participant-disjoint cross-fitting of group prior, 4-day training, later days held out. Low step is neither free time nor sedentary posture. Dynamic trigger is retrospective replay using preceding five classified minutes; wearable real-time availability not established. Oracle uses future information and is only an upper bound. Window lengths compare equal number of prompts, not equal exercise dose. Multiple exploratory comparisons are not multiplicity-adjusted. Smooth scores with 31-minute kernel, tie-breaking by proximity to group optimum; shrinkage strengths fixed before this run, not selected on held-out outcomes.'}
+          pathlib.Path('results/summary.json').write_text(json.dumps(output,indent=2))
+          pd.DataFrame(subgroup).to_csv('results/regularity_subgroups.csv',index=False)
+          print('RESULT_JSON_BEGIN')
+          print(json.dumps(output))
+          print('RESULT_JSON_END')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nhanes-personalization-boundary
+          path: results/
