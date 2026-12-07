@@ -1,0 +1,122 @@
+name: VR fNIRS network
+on:
+  push:
+    paths: ['.github/workflows/vr-fnirs-network.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  analysis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - run: |
+          curl -fL --retry 3 https://data.nemar.org/nm000996/v2.0.1.zip -o dataset.zip
+          unzip -q dataset.zip -d data
+          pip install numpy pandas scipy h5py statsmodels requests
+      - name: Network and spatial analysis
+        run: |
+          mkdir results
+          OPENBLAS_NUM_THREADS=1 python - <<'PY'
+          import pathlib,numpy as np,pandas as pd,h5py
+          from scipy.signal import butter,sosfiltfilt
+          import statsmodels.formula.api as smf
+          from statsmodels.stats.multitest import multipletests
+          rng=np.random.default_rng(20261207)
+          rows=[]; qc=[]
+          for p in sorted(pathlib.Path('data').rglob('*_nirs.snirf')):
+              e=pd.read_csv(str(p).replace('_nirs.snirf','_events.tsv'),sep='\t')
+              with h5py.File(p) as f:
+                  d=f['nirs/data1']; t=np.asarray(d['time']).ravel(); y=np.asarray(d['dataTimeSeries'])
+                  labels=[d[f'measurementList{j}/dataTypeLabel'][()] for j in range(1,45)]
+                  labels=[v.decode().lower() if isinstance(v,bytes) else str(v).lower() for v in labels]
+              s,session=p.name.split('_')[:2]; group=s.split('-')[1].rstrip('0123456789')
+              fs=1/np.median(np.diff(t))
+              X=np.zeros((len(t),24))
+              for ev in e.itertuples():
+                  c={'congruent':0,'incongruent':1}[ev.trial_type]
+                  lag=np.floor(t-ev.onset).astype(int)
+                  idx=np.flatnonzero((lag>=0)&(lag<12)); X[idx,12*c+lag[idx]]+=1
+              dy=np.diff(y,axis=0,prepend=y[:1]); med=np.median(dy,axis=0)
+              mad=1.4826*np.median(np.abs(dy-med),axis=0)
+              bad=np.mean(np.abs(dy-med)/np.maximum(mad,1e-12)>8,axis=1)>.2
+              bad=np.convolve(bad.astype(int),np.ones(9,dtype=int),mode='same')>0
+              keep=(~bad)&(t>=e.onset.min())&(t<=e.onset.max()+7)
+              qc.append(dict(subject=s,session=session,retained=keep.sum(),total=len(t),trials=len(e)))
+              if keep.sum()<1000:continue
+              tt=np.linspace(-1,1,len(t))
+              for band,high in [('wide',.3),('narrow',.15)]:
+                  sos=butter(2,[.01,high],fs=fs,btype='bandpass',output='sos')
+                  Y=sosfiltfilt(sos,y,axis=0)
+                  D=np.column_stack([sosfiltfilt(sos,X,axis=0),np.ones(len(t)),tt,tt**2])
+                  for sp in ['hbo','hbr']:
+                      ii=[i for i,v in enumerate(labels) if v==sp]; assert len(ii)==22
+                      z=Y[:,ii]
+                      b=np.linalg.lstsq(D[keep],z[keep],rcond=1e-8)[0]
+                      a=(b[12:24]-b[:12])[2:7].mean(axis=0)
+                      power=a*a; w=power/max(power.sum(),1e-30)
+                      entropy=-np.sum(w*np.log(np.maximum(w,1e-30)))/np.log(22)
+                      base=dict(subject=s,session=session,group=group,band=band,species=sp)
+                      rows.append(dict(**base,mode='spatial',metric='response_rms',value=np.sqrt(power.mean())))
+                      rows.append(dict(**base,mode='spatial',metric='response_entropy',value=entropy))
+                      res=(z-D@b)[keep]
+                      good=np.std(res,axis=0)>1e-12
+                      if good.sum()!=22:continue
+                      for mode in ['residual','global_adjusted']:
+                          v=res.copy()
+                          if mode=='global_adjusted':
+                              g=v.mean(axis=1); A=np.column_stack([np.ones(len(g)),g])
+                              v=v-A@np.linalg.lstsq(A,v,rcond=None)[0]
+                          C=np.corrcoef(v,rowvar=False)
+                          if not np.isfinite(C).all():continue
+                          edges=np.arctanh(np.clip(C[np.triu_indices(22,1)],-.999,.999))
+                          eig=np.maximum(np.linalg.eigvalsh(C),0); q=eig/eig.sum()
+                          metrics={'mean_abs_connectivity':np.abs(edges).mean(),'edge_dispersion':edges.std(),'effective_rank':np.exp(-np.sum(q*np.log(np.maximum(q,1e-30))))}
+                          if mode=='residual':metrics['mean_signed_connectivity']=edges.mean()
+                          for metric,value in metrics.items():rows.append(dict(**base,mode=mode,metric=metric,value=value))
+          df=pd.DataFrame(rows); df.to_csv('results/network_features.csv',index=False)
+          pd.DataFrame(qc).to_csv('results/qc.csv',index=False)
+          exclude=['sub-control09','sub-vr13','sub-control03','sub-traditional07','sub-traditional06']
+          out=[]
+          for (band,sp,mode,metric),g in df.groupby(['band','species','mode','metric']):
+              for strict in [False,True]:
+                  z=g[~g.subject.isin(exclude)] if strict else g
+                  w=z.pivot(index=['subject','group'],columns='session',values='value').dropna().reset_index().rename(columns={'ses-pre':'pre','ses-post':'post'})
+                  if len(w)<15:continue
+                  m=smf.ols("post ~ pre + C(group, Treatment(reference='traditional'))",w).fit(cov_type='HC3',use_t=True)
+                  k="C(group, Treatment(reference='traditional'))[T.vr]"
+                  ci=m.conf_int().loc[k]
+                  out.append(dict(band=band,species=sp,mode=mode,metric=metric,strict=strict,n=len(w),estimate=m.params[k],p=m.pvalues[k],low=ci.iloc[0],high=ci.iloc[1]))
+          o=pd.DataFrame(out);o['holm']=o.groupby(['band','strict'])['p'].transform(lambda p:multipletests(p,method='holm')[1])
+          o.to_csv('results/network_ancova.csv',index=False)
+          print('NETWORK RESULTS',o.sort_values('p').head(24).to_string(index=False))
+          print('TOTAL TESTS',len(o),'corrected significant',sum(o.holm<.05))
+          PY
+      - name: OSF source inventory
+        continue-on-error: true
+        run: |
+          python - <<'PY'
+          import requests,json
+          root='https://api.osf.io/v2/nodes/dhqb3/files/'
+          q=[root];seen=set(); inventory=[]
+          while q and len(seen)<150:
+              u=q.pop(0)
+              if u in seen:continue
+              seen.add(u)
+              r=requests.get(u,timeout=25);r.raise_for_status();j=r.json()
+              for x in j['data']:
+                  a=x['attributes']; links=x.get('links',{})
+                  inventory.append(dict(name=a.get('name'),path=a.get('materialized_path'),kind=a.get('kind'),download=links.get('download')))
+                  rel=x.get('relationships',{}).get('files',{}).get('links',{}).get('related')
+                  if isinstance(rel,dict):rel=rel.get('href')
+                  if rel:q.append(rel)
+              if j.get('links',{}).get('next'):q.append(j['links']['next'])
+          with open('results/osf_inventory.json','w') as f:json.dump(inventory,f,indent=2)
+          print('OSF items',len(inventory),'remaining pages',len(q))
+          for x in inventory[:60]:print(x['kind'],x['path'],x['name'])
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vr-fnirs-network
+          path: results/
