@@ -1,0 +1,107 @@
+name: VR fNIRS robustness
+on:
+  push:
+    paths: ['.github/workflows/vr-fnirs-robust.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  analysis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - run: |
+          curl -fL --retry 3 https://data.nemar.org/nm000996/v2.0.1.zip -o dataset.zip
+          unzip -q dataset.zip -d data
+          pip install numpy pandas scipy h5py statsmodels
+      - name: FIR analysis
+        run: |
+          mkdir results
+          OPENBLAS_NUM_THREADS=1 python - <<'PY'
+          import pathlib, numpy as np, pandas as pd, h5py
+          from scipy.signal import butter,sosfiltfilt
+          from scipy.stats import t as td
+          import statsmodels.formula.api as smf
+          from statsmodels.stats.multitest import multipletests
+          rng=np.random.default_rng(20261207)
+          rows=[]
+          for p in sorted(pathlib.Path('data').rglob('*_nirs.snirf')):
+              e=pd.read_csv(str(p).replace('_nirs.snirf','_events.tsv'),sep='\t')
+              with h5py.File(p) as f:
+                  d=f['nirs/data1']; t=np.asarray(d['time']).ravel(); y=np.asarray(d['dataTimeSeries'])
+                  labels=[d[f'measurementList{j}/dataTypeLabel'][()] for j in range(1,45)]
+                  labels=[v.decode().lower() if isinstance(v,bytes) else str(v).lower() for v in labels]
+              subject,session=p.name.split('_')[:2]
+              fs=1/np.median(np.diff(t))
+              # FIR basis estimates both conditions simultaneously, including prior-trial overlap.
+              X=np.zeros((len(t),24))
+              for ev in e.itertuples():
+                  c={'congruent':0,'incongruent':1}[ev.trial_type]
+                  lag=np.floor(t-ev.onset).astype(int)
+                  idx=np.flatnonzero((lag>=0)&(lag<12))
+                  X[idx,12*c+lag[idx]]+=1
+              tt=np.linspace(-1,1,len(t))
+              X=np.column_stack([X,np.ones(len(t)),tt,tt**2])
+              for band in ['wide','narrow']:
+                  high=.3 if band=='wide' else .15
+                  sos=butter(2,[.01,high],fs=fs,btype='bandpass',output='sos')
+                  Y=sosfiltfilt(sos,y,axis=0)
+                  D=sosfiltfilt(sos,X[:,:24],axis=0)
+                  D=np.column_stack([D,np.ones(len(t)),tt,tt**2])
+                  # Robust sample censoring based on extreme multichannel derivative, not group labels.
+                  dy=np.diff(y,axis=0,prepend=y[:1]); med=np.median(dy,axis=0)
+                  mad=1.4826*np.median(np.abs(dy-med),axis=0)
+                  bad=np.mean(np.abs(dy-med)/np.maximum(mad,1e-12)>8,axis=1)>.2
+                  bad=np.convolve(bad.astype(int),np.ones(9,dtype=int),mode='same')>0
+                  keep=~bad
+                  if keep.mean()<.7: continue
+                  for sp in ['hbo','hbr']:
+                      ii=[i for i,v in enumerate(labels) if v==sp]
+                      assert len(ii)==22
+                      z=np.column_stack([np.median(Y[:,ii],axis=1),Y[:,ii]])
+                      b=np.linalg.lstsq(D[keep],z[keep],rcond=1e-8)[0]
+                      delta=b[12:24]-b[:12]
+                      for k in range(23):
+                          a=delta[:,k]
+                          rows.append(dict(subject=subject,session=session,group=subject.split('-')[1].rstrip('0123456789'),band=band,species=sp,channel=k,retained=keep.mean(),mean=a[2:7].mean(),late=a[5:7].mean(),early=a[2:4].mean(),shape=a[5:7].mean()-a[2:4].mean()))
+          df=pd.DataFrame(rows); df.to_csv('results/fir_features.csv',index=False)
+          print('QC',df.groupby(['band','session']).subject.nunique().to_string(), 'retained min',df.retained.min())
+          exclude=['sub-control09','sub-vr13','sub-control03','sub-traditional07','sub-traditional06']
+          out=[]
+          for (band,sp,ch),g in df.groupby(['band','species','channel']):
+              for strict in [False,True]:
+                  z=g[~g.subject.isin(exclude)] if strict else g
+                  for metric in ['mean','late','early','shape']:
+                      w=z.pivot(index=['subject','group'],columns='session',values=metric).dropna().reset_index().rename(columns={'ses-pre':'pre','ses-post':'post'})
+                      for ref,comp in [('traditional','vr'),('control','vr'),('control','traditional')]:
+                          if ch!=0 and (ref!='traditional' or comp!='vr' or metric!='late'): continue
+                          m=smf.ols(f"post ~ pre + C(group, Treatment(reference='{ref}'))",w).fit(cov_type='HC3',use_t=True)
+                          key=f"C(group, Treatment(reference='{ref}'))[T.{comp}]"
+                          ci=m.conf_int().loc[key]
+                          out.append(dict(band=band,species=sp,channel=ch,strict=strict,metric=metric,contrast=comp+'-'+ref,n=len(w),estimate=m.params[key],p=m.pvalues[key],low=ci.iloc[0],high=ci.iloc[1]))
+          o=pd.DataFrame(out)
+          o['holm']=o.groupby(['band','strict',o.channel.eq(0)])['p'].transform(lambda p:multipletests(p,method='holm')[1])
+          o.to_csv('results/fir_ancova.csv',index=False)
+          print('GLOBAL',o[(o.channel==0)&(o.contrast=='vr-traditional')].to_string(index=False))
+          print('CHANNEL TOP',o[o.channel>0].sort_values('p').head(12).to_string(index=False))
+          # Leave-one-subject-out and randomization sensitivity for prior candidate only.
+          for band in ['wide','narrow']:
+              for strict in [False,True]:
+                  g=df[(df.band==band)&(df.species=='hbr')&(df.channel==0)]
+                  if strict:g=g[~g.subject.isin(exclude)]
+                  w=g.pivot(index=['subject','group'],columns='session',values='late').dropna().reset_index().rename(columns={'ses-pre':'pre','ses-post':'post'})
+                  w=w[w.group.isin(['vr','traditional'])].reset_index(drop=True)
+                  a=w.post.to_numpy(); b=w.pre.to_numpy(); c=(w.group=='vr').astype(float).to_numpy()
+                  def coef(a,b,c):
+                      X=np.column_stack([np.ones(len(a)),b,c])
+                      return np.linalg.lstsq(X,a,rcond=None)[0][-1]
+                  obs=coef(a,b,c)
+                  perm=np.array([coef(a,b,rng.permutation(c)) for _ in range(4999)])
+                  loo=np.array([coef(np.delete(a,i),np.delete(b,i),np.delete(c,i)) for i in range(len(a))])
+                  print('CANDIDATE',band,strict,'n',len(a),'coef',obs,'permutation_p',(1+sum(abs(perm)>=abs(obs)))/5000,'LOO range',loo.min(),loo.max())
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vr-fnirs-robust
+          path: results/
