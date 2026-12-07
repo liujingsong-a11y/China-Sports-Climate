@@ -713,6 +713,135 @@ if r17:
  print('R17 PRIMARY:');print(t[idx].to_string(index=False))
  print('R17 SENSITIVITY:');print(t[~idx].to_string(index=False))
 else:print('R17 NO ESTIMABLE MODELS')
+
+# R18: within-person concordance across evaluation dimensions; no gold standard claimed.
+# Rank inversions conditional on comparable day pairs, and uncertainty by person.
+from scipy.stats import kendalltau
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score, average_precision_score, brier_score_loss
+from sklearn.model_selection import GroupKFold
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from itertools import combinations
+r18=d17.copy()
+metrics18={'steps':'steps','motion':'acc','cardiac':'dose','logged_duration':'activity_minutes','physical_rating':'physical_load_subjective','sport_rating':'sport_hardness'}
+# Common complete-case sample for comparable matrix; sport rating is only defined on sport days.
+core=['steps','motion','cardiac','logged_duration','physical_rating']
+cc18=r18.dropna(subset=[metrics18[k] for k in core]).copy()
+print('R18 COMPLETE SAMPLE:',json.dumps({'people':cc18.person.nunique(),'days':len(cc18)}))
+out18=[]
+def concordance18(z,label,names):
+ for ka,kb in combinations(names,2):
+  a,b=metrics18[ka],metrics18[kb];vals=[];n_pairs=0
+  for person,q in z.dropna(subset=[a,b]).groupby('person'):
+   if len(q)<3:continue
+   aa=q[a].to_numpy(float);bb=q[b].to_numpy(float)
+   i,j=np.triu_indices(len(q),1)
+   da=np.sign(aa[i]-aa[j]);db=np.sign(bb[i]-bb[j]);valid=(da!=0)&(db!=0)
+   if not valid.any():continue
+   reverse=float(np.mean(da[valid]!=db[valid]))
+   tie=float(np.mean((da==0)^(db==0)))
+   tau=kendalltau(aa,bb).statistic
+   vals.append((reverse,tie,tau));n_pairs+=int(valid.sum())
+  if len(vals)<12:continue
+  ar=np.asarray(vals)
+  for k,metric in enumerate(['reverse_non_tied','one_metric_tie','kendall_tau_b']):
+   v=ci_mean(ar[:,k]);out18.append(dict(sample=label,a=ka,b=kb,metric=metric,people=len(ar),comparable_pairs=n_pairs,mean=v[0],lo=v[1],hi=v[2]))
+concordance18(cc18,'common_core',core)
+concordance18(r18,'pairwise_available',list(metrics18))
+concordance18(cc18[cc18.hr_minutes>=.95*1440],'high_HR_coverage',core)
+concordance18(cc18[cc18.nonwalk_minutes==0],'no_logged_nonwalking',core)
+# Same person, same monitoring session as sensitivity; calculate per-person averages across pairs.
+t18=pd.DataFrame(out18)
+if len(t18):
+ t18.to_csv(out/'r18_concordance.csv',index=False)
+ print('R18 CONCORDANCE:');print(t18.to_string(index=False))
+# Objective load proxies and perception: equal-person within-person ranking, cross-validation.
+# Predicting SAME-DAY VT1 exposure is estimation, not next-day forecasting or proof of criterion validity.
+# Reference is ECG-derived threshold exposure; no cardiac features derived from target in predictors.
+r18['logsteps']=np.log1p(r18.steps)
+r18['logactivity']=np.log1p(r18.activity_minutes)
+r18['lognonwalk']=np.log1p(r18.nonwalk_minutes)
+r18['logdose']=np.log1p(r18.dose)
+r18['fitness']=pd.to_numeric(r18.get('cpet__vo2_kg_vo2peak',np.nan),errors='coerce')
+r18['age']=pd.to_numeric(r18.get('subject__age',np.nan),errors='coerce')
+r18['bmi']=pd.to_numeric(r18.get('subject__bmi',np.nan),errors='coerce')
+r18['logacc90']=pd.to_numeric(r18.get('acc__log_rms_p90',np.nan),errors='coerce')
+r18['logjerk']=pd.to_numeric(r18.get('acc__log_jerk_mean',np.nan),errors='coerce')
+r18['acc_cv']=pd.to_numeric(r18.get('acc__rms_cv',np.nan),errors='coerce')
+r18['lnsdnn']=pd.to_numeric(r18.get('hrv__night_clock_lnsdnn',np.nan),errors='coerce')
+blocks18={'steps':['logsteps'],'steps_activity':['logsteps','logactivity','lognonwalk'],'steps_motion':['logsteps','acc','logacc90','logjerk','acc_cv'],'steps_selfreport':['logsteps','physical_load_subjective','mental_load','sleep_quality'],'noncardiac_full':['logsteps','logactivity','lognonwalk','acc','logacc90','logjerk','acc_cv','physical_load_subjective','mental_load','sleep_quality','sleepdur','fitness','age','bmi','weekend','logcarbs','logcalories']}
+# Robust nested cross-validation, model selection only within outer training people.
+from sklearn.linear_model import Ridge
+from sklearn.metrics import mean_absolute_error
+def pmae18(y,p,g):return float(pd.DataFrame({'e':np.abs(y-p),'g':g}).groupby('g').e.mean().mean())
+def fit18(cols,alpha):
+ return make_pipeline(SimpleImputer(strategy='median',add_indicator=True,keep_empty_features=True),StandardScaler(),Ridge(alpha=alpha))
+z18=r18.dropna(subset=['dose','logsteps']).reset_index(drop=True)
+y18=z18.dose.to_numpy(float);g18=z18.person.to_numpy()
+pr18={k:np.full(len(z18),np.nan) for k in blocks18}
+pr18['training_median']=np.full(len(z18),np.nan)
+if z18.person.nunique()>=20:
+ for tr,te in GroupKFold(n_splits=5).split(z18,y18,g18):
+  pr18['training_median'][te]=float(np.median(y18[tr]))
+  for name,cols in blocks18.items():
+   errors=[]
+   for alpha in (1.,10.,100.,1000.):
+    pred=np.full(len(tr),np.nan)
+    for a,b in GroupKFold(n_splits=3).split(z18.iloc[tr],y18[tr],g18[tr]):
+     m=fit18(cols,alpha);m.fit(z18.iloc[tr[a]][cols],np.log1p(y18[tr[a]]));pred[b]=np.maximum(0,np.expm1(m.predict(z18.iloc[tr[b]][cols])))
+    errors.append(pmae18(y18[tr],pred,g18[tr]))
+   m=fit18(cols,(1.,10.,100.,1000.)[int(np.argmin(errors))]);m.fit(z18.iloc[tr][cols],np.log1p(y18[tr]));pr18[name][te]=np.maximum(0,np.expm1(m.predict(z18.iloc[te][cols])))
+ losses=pd.DataFrame({k:np.abs(p-y18) for k,p in pr18.items()});losses['person']=g18;losses=losses.groupby('person').mean()
+ predrows=[]
+ for name in pr18:
+  v=ci_mean(losses.steps-losses[name])
+  predrows.append(dict(model=name,people=len(losses),days=len(z18),mae=float(losses[name].mean()),improvement_vs_steps=v[0],lo=v[1],hi=v[2]))
+ pt=pd.DataFrame(predrows);pt.to_csv(out/'r18_estimation.csv',index=False);print('R18 ESTIMATION:');print(pt.to_string(index=False))
+ # Binary same-day exposure thresholds, not clinical activity recommendations.
+ classrows=[]
+ for cutoff in (10,20,30):
+  yy=(y18>=cutoff).astype(int)
+  if min(yy.sum(),len(yy)-yy.sum())<20:continue
+  probs={name:np.full(len(z18),np.nan) for name in blocks18}
+  for tr,te in GroupKFold(n_splits=5).split(z18,yy,g18):
+   for name,cols in blocks18.items():
+    scores=[]
+    for C in (.01,.1,1.,10.):
+     inp=np.full(len(tr),np.nan)
+     for a,b in GroupKFold(n_splits=3).split(z18.iloc[tr],yy[tr],g18[tr]):
+      if np.unique(yy[tr[a]]).size<2:inp[b]=yy[tr[a]].mean();continue
+      m=make_pipeline(SimpleImputer(strategy='median',add_indicator=True,keep_empty_features=True),StandardScaler(),LogisticRegression(C=C,max_iter=1000))
+      m.fit(z18.iloc[tr[a]][cols],yy[tr[a]]);inp[b]=m.predict_proba(z18.iloc[tr[b]][cols])[:,1]
+     scores.append(float(pd.DataFrame({'e':(inp-yy[tr])**2,'g':g18[tr]}).groupby('g').e.mean().mean()))
+    if np.unique(yy[tr]).size<2:probs[name][te]=yy[tr].mean();continue
+    m=make_pipeline(SimpleImputer(strategy='median',add_indicator=True,keep_empty_features=True),StandardScaler(),LogisticRegression(C=(.01,.1,1.,10.)[int(np.argmin(scores))],max_iter=1000))
+    m.fit(z18.iloc[tr][cols],yy[tr]);probs[name][te]=m.predict_proba(z18.iloc[te][cols])[:,1]
+  w=1/z18.groupby('person').person.transform('size').to_numpy()
+  base=(probs['steps']-yy)**2
+  for name,p in probs.items():
+   delta=pd.DataFrame({'d':base-(p-yy)**2,'g':g18}).groupby('g').d.mean()
+   v=ci_mean(delta)
+   classrows.append(dict(cutoff=cutoff,model=name,people=z18.person.nunique(),days=len(z18),positive=int(yy.sum()),auc=roc_auc_score(yy,p,sample_weight=w),ap=average_precision_score(yy,p,sample_weight=w),brier=float(np.average((p-yy)**2,weights=w)),brier_improvement=v[0],lo=v[1],hi=v[2]))
+ if classrows:
+  ct18=pd.DataFrame(classrows);ct18.to_csv(out/'r18_classification.csv',index=False);print('R18 CLASSIFICATION:');print(ct18.to_string(index=False))
+# Test differential measurement relation on same days and same scale (both ratings are 1-5).
+# Explicit interaction via within-person rating difference outcome, not significance comparisons.
+r18['rating_diff']=r18.physical_load_subjective-r18.physical_load_objective
+before18=len(r17)
+for x,controls in [('acc',['logdose','logactivity','weekend']),('logdose',['acc','logactivity','weekend']),('logsteps',['acc','logdose','logactivity','weekend'])]:
+ model17(r18,'R18','rating_diff',x,controls,wild=True)
+ model17(r18,'R18','rating_diff',x,controls,tag='equal_person',equal=True)
+# Whether noncardiac signal adds independent same-day cardiac exposure information beyond steps.
+for x,cs in [('acc',['logsteps','logactivity','lognonwalk','weekend']),('logactivity',['logsteps','acc','lognonwalk','weekend']),('physical_load_subjective',['logsteps','acc','logactivity','weekend']),('mental_load',['logsteps','acc','logactivity','physical_load_subjective','sleepdur','weekend'])]:
+ model17(r18,'R18','logdose',x,cs,wild=True)
+ model17(r18,'R18','logdose',x,cs,tag='equal_person',equal=True)
+if len(r17)>before18:
+ t=pd.DataFrame(r17[before18:]);t['holm_primary']=np.nan;idx=t.spec=='primary';t.loc[idx,'holm_primary']=multipletests(t.loc[idx,'p'],method='holm')[1];t['holm_all']=multipletests(t.p,method='holm')[1]
+ t['holm_wild']=np.nan;iw=idx&t.wild_p.notna();t.loc[iw,'holm_wild']=multipletests(t.loc[iw,'wild_p'],method='holm')[1]
+ t.to_csv(out/'r18_differential_models.csv',index=False);print('R18 DIFFERENTIAL MODELS:');print(t.to_string(index=False))
+
 sys.exit(0)
 
 # R15 analysis: inventory, next-calendar-day outcomes, group-aware nested validation.
