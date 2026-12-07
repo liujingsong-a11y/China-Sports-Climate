@@ -1,0 +1,275 @@
+name: NHANES reminder budget optimization
+on:
+  push:
+    branches: [nhanes-window-pilot]
+    paths: ['.github/workflows/nhanes-reminder-budget.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas
+      - name: Download public data
+        run: |
+          mkdir data
+          for v in scsslsteps scrfsteps PAXPREDM PAXFLGSM PAXMTSM; do
+            curl -fL --retry 3 "https://physionet.org/files/minute-level-step-count-nhanes/1.0.3/csv/nhanes_1440_${v}.csv.xz" -o "data/${v}.csv.xz"
+          done
+          curl -fL --retry 3 https://physionet.org/files/minute-level-step-count-nhanes/1.0.3/SHA256SUMS.txt -o data/SHA256SUMS.txt
+          for pair in '2011 G' '2013 H'; do
+            read -r year suffix <<< "$pair"
+            for file in DEMO OCQ; do
+              curl -fL --retry 3 "https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/$year/DataFiles/${file}_${suffix}.xpt" -o "data/${file}_${suffix}.xpt"
+            done
+          done
+      - name: Run pilot
+        shell: bash
+        run: |
+          mkdir results
+          python - <<'PY'
+          import numpy as np, pandas as pd, itertools, hashlib, pathlib, json
+          root=pathlib.Path('data')
+          keys=['SEQN','PAXDAYM','PAXDAYWM']
+          mins=[f'min_{i:04d}' for i in range(1,1441)]
+          names=['scsslsteps','scrfsteps','PAXPREDM','PAXFLGSM','PAXMTSM']
+          manifest={line.split()[-1].lstrip('*').split('/')[-1]:line.split()[0] for line in (root/'SHA256SUMS.txt').read_text().splitlines() if len(line.split())>=2}
+          for v in names:
+              p=root/(v+'.csv.xz')
+              expected=manifest.get('nhanes_1440_'+v+'.csv.xz')
+              # CSV and XPT names differ, so each hash is unique.
+              if expected is None or hashlib.sha256(p.read_bytes()).hexdigest()!=expected:
+                  raise ValueError('Checksum mismatch or missing manifest entry: '+v)
+          demo=[]
+          for cycle,suffix in [(2011,'G'),(2013,'H')]:
+              d=pd.read_sas(root/('DEMO_'+suffix+'.xpt'),format='xport')
+              o=pd.read_sas(root/('OCQ_'+suffix+'.xpt'),format='xport')
+              d=d[['SEQN','RIDAGEYR','RIAGENDR','INDFMPIR','WTMEC2YR','SDMVSTRA','SDMVPSU']].merge(o[['SEQN','OCD150','OCQ180']],on='SEQN',how='left',validate='one_to_one')
+              d['cycle']=cycle
+              demo.append(d)
+          demo=pd.concat(demo,ignore_index=True).set_index('SEQN',verify_integrity=True)
+          people=[]; seen=set(); pending=[]; current=None; total_days=0
+          def finish(rows):
+              if not rows:return
+              pid=rows[0][0]
+              if pid in seen:raise ValueError('Subject rows not contiguous')
+              seen.add(pid)
+              if pid not in demo.index:return
+              rows=sorted(rows,key=lambda r:r[1])
+              if len({r[1] for r in rows})!=len(rows):raise ValueError('Duplicate day')
+              valid=[]
+              for _,day,s1,s2,wear,flag,mims in rows:
+                  if day in [1,9]:continue
+                  ok=(wear==1)&(flag==0)&np.isfinite(s1)&np.isfinite(s2)&(s1>=0)&(s2>=0)&np.isfinite(mims)&(mims>=0)
+                  if ok.sum()>=600:
+                      valid.append(np.stack([ok&(s1<=0),ok&(s2<=0),ok&(mims<10.558),ok&(mims<5),ok&(s1<=0)&(mims<10.558),ok]))
+              if len(valid)>=6:people.append((pid,np.stack(valid)))
+          readers=[pd.read_csv(root/(v+'.csv.xz'),usecols=keys+mins,chunksize=256) for v in names]
+          for parts in itertools.zip_longest(*readers):
+              if any(x is None for x in parts):raise ValueError('File length mismatch')
+              k=parts[0][keys].reset_index(drop=True)
+              if any(not k.equals(x[keys].reset_index(drop=True)) for x in parts[1:]):raise ValueError('File keys mismatch')
+              vals=[p[mins].to_numpy(dtype=np.float32) for p in parts[:3]]
+              flag=parts[3][mins].replace({'TRUE':1,'FALSE':0,True:1,False:0}).to_numpy(dtype=np.float32)
+              mims=parts[4][mins].to_numpy(dtype=np.float32)
+              for i,(pid,day,weekday) in enumerate(k.itertuples(index=False,name=None)):
+                  pid=int(pid)
+                  if current is not None and pid!=current:finish(pending);pending=[]
+                  current=pid
+                  pending.append((pid,int(day),vals[0][i].copy(),vals[1][i].copy(),vals[2][i].copy(),flag[i].copy(),mims[i].copy()))
+                  total_days+=1
+          finish(pending)
+          ids=np.array([p[0] for p in people])
+          meta=demo.loc[ids].reset_index()
+          adult=(meta.RIDAGEYR>=20).to_numpy()
+          weights=meta.WTMEC2YR.to_numpy()/2
+          cycles=meta.cycle.to_numpy()
+          N=len(ids)
+          assert N and all(np.isfinite(weights)) and all(weights>0)
+          def wmean(x,w):return float(np.sum(x*w)/np.sum(w))
+          # Design-based SE for fixed fitted rules, conditional on inclusion and trained models.
+          # Domain estimation retains zero influence for all sampled examined participants outside the domain.
+          psu=demo.loc[demo.WTMEC2YR>0,['cycle','SDMVSTRA','SDMVPSU']].drop_duplicates()
+          clusters=list(psu.groupby(['cycle','SDMVSTRA']).SDMVPSU.apply(list).items())
+          def estimate(x,mask):
+              w=weights*mask
+              n=int(mask.sum())
+              if n<30 or w.sum()==0:return {'n':n,'mean':None,'ci95':None}
+              m=wmean(x,w)
+              z=w*(x-m)/w.sum()
+              d=meta[['cycle','SDMVSTRA','SDMVPSU']].copy()
+              d['z']=z
+              g=d.groupby(['cycle','SDMVSTRA','SDMVPSU']).z.sum().to_dict()
+              var=0.;df=0
+              for (c,s),p in clusters:
+                  a=np.array([g.get((c,s,u),0.) for u in p])
+                  if len(a)>1:var+=len(a)/(len(a)-1)*np.sum((a-a.mean())**2);df+=len(a)-1
+              e=1.96*np.sqrt(var)
+              return {'n':n,'mean':m,'ci95':[float(m-e),float(m+e)],'design_df':df}
+          # Common 5-minute decision grid, 07:00 to 21:55, windows must end by 22:00.
+          # All policies are open-loop with respect to matching outcomes: no retry using future success.
+          grid=np.arange(420,1320,5)
+          G=len(grid)
+          schemes={'1x15':[1]*15,'3x5':[3]*5,'5x3':[5]*3,'7plus8':[7,8],'15x1':[15]}
+          rules=[1,3,5,10]
+          adultids=np.flatnonzero(adult)
+          train_owner=np.repeat(adultids,4)
+          test_owner=np.concatenate([np.repeat(i,len(people[i][1])-4) for i in adultids])
+          tw=weights[train_owner]/4
+          test_counts=np.bincount(test_owner,minlength=N)
+          train_cycle=cycles[train_owner]
+          test_cycle=cycles[test_owner]
+          assert np.all(test_counts[adult]>0)
+          def aggregate(x):
+              # Means within person, preserving same participants and days in every policy.
+              return np.divide(np.bincount(test_owner,weights=x,minlength=N),test_counts,out=np.zeros(N),where=test_counts>0)
+          def get_targets(a):
+              out={}
+              for L in [1,3,5,7,8,15]:
+                  m=np.lib.stride_tricks.sliding_window_view(a,L,axis=1).all(axis=-1)[:,grid]
+                  m[:,grid+L>1320]=False
+                  out[L]=m
+              return out
+          def next_trigger(a,h):
+              m=np.lib.stride_tricks.sliding_window_view(a,h,axis=1).all(axis=-1)[:,grid-h]
+              i=np.where(m,np.arange(G),G)
+              return np.concatenate([np.minimum.accumulate(i[:,::-1],axis=1)[:,::-1],np.full((len(a),1),G)],axis=1).astype(np.int16)
+          def gap_idx(L,gap):
+              return int(np.ceil((L+gap)/5))
+          def dyn(targets,nxt,lengths,gap):
+              # Select first qualifying start after previous scheduled bout and break.
+              # Never observe whether the proposed future window is successful to select next prompt.
+              d=len(nxt); row=np.arange(d); pos=np.zeros(d,dtype=np.int16)
+              matched=np.zeros(d,dtype=np.int16); sent=np.zeros(d,dtype=np.int16); hits=np.zeros(d,dtype=np.int16)
+              sched=np.zeros(d,dtype=np.int16)
+              for L in lengths:
+                  idx=nxt[row,np.minimum(pos,G)]
+                  feasible=(idx<G)&(grid[np.minimum(idx,G-1)]+L<=1320)
+                  j=np.minimum(idx,G-1)
+                  success=feasible&targets[L][row,j]
+                  matched+=L*success;hits+=success;sent+=feasible;sched+=L*feasible
+                  pos=np.where(feasible,np.minimum(idx+gap_idx(L,gap),G),G).astype(np.int16)
+              return matched,sent,hits,sched
+          def static_schedule(scores,lengths,gap):
+              # Maximize expected matched minutes with same common grid and end-to-start break.
+              # Require every scheduled prompt; no optimization on test records.
+              dp=np.zeros(G+1); paths=[]
+              for L in reversed(lengths):
+                  cur=np.full(G+1,-np.inf); choose=np.zeros(G,dtype=bool)
+                  for j in range(G-1,-1,-1):
+                      take=L*scores[L][j]+dp[min(j+gap_idx(L,gap),G)] if grid[j]+L<=1320 else -np.inf
+                      skip=cur[j+1]
+                      if np.isfinite(take) and take>=skip:cur[j]=take;choose[j]=True
+                      else:cur[j]=skip
+                  dp=cur;paths.append(choose)
+              if not np.isfinite(dp[0]):raise ValueError('Infeasible scheme')
+              pos=0;out=[]
+              for L,choose in zip(lengths,reversed(paths)):
+                  idx=np.flatnonzero(choose[pos:])
+                  if not len(idx):raise ValueError('No feasible static schedule')
+                  j=pos+idx[0];out.append(j);pos=min(j+gap_idx(L,gap),G)
+              return out
+          def fixed_schedule(lengths,gap):
+              n=len(lengths)
+              idx=[(G-1)//2] if n==1 else np.rint(np.linspace(0,G-1-int(np.ceil(lengths[-1]/5))+1,n)).astype(int).tolist()
+              if any(grid[j]+L>1320 for j,L in zip(idx,lengths)) or any(b-a<gap_idx(L,gap) for a,b,L in zip(idx[:-1],idx[1:],lengths[:-1])):raise ValueError('Invalid fixed schedule')
+              return idx
+          def static_eval(targets,lengths,idx):
+              a=np.stack([targets[L][:,j] for L,j in zip(lengths,idx)],axis=1)
+              d=len(a); return (a@np.array(lengths),np.full(d,len(lengths)),a.sum(axis=1),np.full(d,15))
+          def oracle(targets,lengths,gap):
+              # Future-aware upper bound; may skip a planned bout. This guarantees domination
+              # of all tested policies, including partially successful schedules.
+              d=len(next(iter(targets.values())))
+              dp=np.zeros((d,G+1),dtype=np.uint8)
+              for L in reversed(lengths):
+                  cur=np.zeros_like(dp)
+                  cur[:,G]=dp[:,G]
+                  jump=gap_idx(L,gap)
+                  for j in range(G-1,-1,-1):
+                      take=dp[:,min(j+jump,G)]+L*targets[L][:,j] if grid[j]+L<=1320 else 0
+                      cur[:,j]=np.maximum(np.maximum(cur[:,j+1],dp[:,j]),take)
+                  dp=cur
+              return dp[:,0]
+          def pack(a):
+              m,p,h,s=a
+              return {'matched':aggregate(m),'prompts':aggregate(p),'successful_prompts':aggregate(h),'failed_prompts':aggregate(p-h),'scheduled':aggregate(s),'full':aggregate(m==15),'at_least_5':aggregate(m>=5),'at_least_10':aggregate(m>=10)}
+          domains={'adult':adult,'adult_2011_2012':adult&(cycles==2011),'adult_2013_2014':adult&(cycles==2013)}
+          all_results=[]; frontiers=[]; contrasts=[]
+          for k,definition in [(4,'SCSSL_zero_and_MIMS_lt_10.558'),(3,'MIMS_lt_5'),(0,'SCSSL_zero'),(1,'SCRF_zero'),(2,'MIMS_lt_10.558')]:
+              print('Definition',definition,flush=True)
+              a=np.concatenate([people[i][1][:4,k,:] for i in adultids],axis=0)
+              b=np.concatenate([people[i][1][4:,k,:] for i in adultids],axis=0)
+              trtar=get_targets(a); tetar=get_targets(b)
+              trnext={h:next_trigger(a,h) for h in rules}
+              tenext={h:next_trigger(b,h) for h in rules}
+              del a,b
+              for gap in ([15,30,45] if k==4 else [30]):
+                  saved={}
+                  for name,lengths in schemes.items():
+                      fixed=static_eval(tetar,lengths,fixed_schedule(lengths,gap))
+                      predicted=[np.zeros(len(test_owner),dtype=np.int16) for _ in range(4)]
+                      dynamic=[np.zeros(len(test_owner),dtype=np.int16) for _ in range(4)]
+                      choices={}
+                      for c in [2011,2013]:
+                          train=train_cycle!=c;test=test_cycle==c
+                          t={L:v[train] for L,v in trtar.items()}; v={L:x[test] for L,x in tetar.items()}
+                          w=tw[train]
+                          scores={L:np.average(x,axis=0,weights=w) for L,x in t.items()}
+                          idx=static_schedule(scores,lengths,gap)
+                          st=static_eval(v,lengths,idx)
+                          for j in range(4):predicted[j][test]=st[j]
+                          candidates=[]
+                          for h in rules:
+                              d=dyn(t,trnext[h][train],lengths,gap)
+                              candidates.append((wmean(d[0],w),h))
+                          # Rule optimized only on opposite cycle training days, for expected matched minutes.
+                          score,h=max(candidates,key=lambda r:(r[0],r[1]))
+                          dy=dyn(v,tenext[h][test],lengths,gap)
+                          for j in range(4):dynamic[j][test]=dy[j]
+                          choices[str(c)]={'history_minutes':h,'training_matched_minutes':score,'population_start_minutes':[int(grid[j]) for j in idx],'training_scores':candidates}
+                      upper=oracle(tetar,lengths,gap)
+                      assert np.all(upper>=dynamic[0]) and np.all(upper>=predicted[0]) and np.all(upper>=fixed[0])
+                      for q in [fixed,predicted,dynamic]:
+                          assert np.all(q[0]<=q[3]) and np.all(q[3]<=15) and np.all(q[1]<=len(lengths))
+                      policies={'fixed':pack(fixed),'population':pack(predicted),'dynamic':pack(dynamic)}
+                      saved[name]=policies['dynamic']
+                      entry={'definition':definition,'gap':gap,'scheme':name,'max_prompts':len(lengths),'choices':choices,'domains':{}}
+                      for dom,mask in domains.items():
+                          measures={}
+                          for method,p in policies.items():
+                              measures[method]={key:estimate(x,mask) for key,x in p.items()}
+                              measures[method]['gap_to_oracle']=estimate(aggregate(upper)-p['matched'],mask)
+                              measures[method]['delta_vs_population']=estimate(p['matched']-policies['population']['matched'],mask)
+                          measures['oracle']={'matched':estimate(aggregate(upper),mask),'full':estimate(aggregate(upper==15),mask)}
+                          entry['domains'][dom]=measures
+                      all_results.append(entry)
+                      print(json.dumps({'definition':definition,'gap':gap,'scheme':name,'dynamic':entry['domains']['adult']['dynamic'],'oracle':entry['domains']['adult']['oracle'],'choices':choices}),flush=True)
+                  # Fixed max prompt budgets: feasible schemes may use fewer prompts.
+                  # Compare all feasible schemes rather than claim equal realized prompts.
+                  for cap in [1,2,3,5,10,15]:
+                      feasible=[s for s,l in schemes.items() if len(l)<=cap]
+                      for name in feasible:
+                          p=saved[name]
+                          frontiers.append({'definition':definition,'gap':gap,'budget':cap,'scheme':name,'matched':estimate(p['matched'],adult)['mean'],'full':estimate(p['full'],adult)['mean'],'prompts':estimate(p['prompts'],adult)['mean'],'failed_prompts':estimate(p['failed_prompts'],adult)['mean']})
+                  for s1,s2 in [('7plus8','15x1'),('5x3','7plus8'),('3x5','5x3'),('1x15','3x5')]:
+                      x,y=saved[s1],saved[s2]
+                      contrasts.append({'definition':definition,'gap':gap,'from':s2,'to':s1,**{k:estimate(x[k]-y[k],adult) for k in ['matched','full','prompts','failed_prompts','at_least_10']}})
+              del trtar,tetar,trnext,tenext
+          output={'n':N,'adult_n':int(adult.sum()),'adult_test_person_days':len(test_owner),'configs':all_results,'frontiers':frontiers,'contrasts':contrasts,'limitations':'Exploratory. Candidate starts every 5 minutes in 07:00-22:00. End-to-start break 30 minutes primary, 15 and 45 sensitivity for joint definition. Each strategy has same daily scheduled target cap 15 minutes; realized scheduled dose may be lower if trigger absent. Reminder caps shared across eligible schemes, not equal realized counts. Dynamic rule chosen from 1/3/5/10 preceding low minutes using opposite cycle training only; no outcome feedback; historical replay, not actual reminders or exercise. 7+8 approximates 7.5+7.5 with fixed order. Oracle knows future and can skip planned slots. MEC weights not adjusted for monitoring selection, conditional design-based variance normal CI, no multiplicity correction. Low movement not free time or willingness. Day-level activity classification may itself use future sensor data, so real-time deployability unverified.'}
+          pathlib.Path('results/summary.json').write_text(json.dumps(output,indent=2))
+          pd.DataFrame(frontiers).to_csv('results/reminder_budget_frontier.csv',index=False)
+          # Compact logs; full inference available in artifact.
+          print('RESULT_JSON_BEGIN')
+          print(json.dumps({'n':N,'adult_n':int(adult.sum()),'adult_test_person_days':len(test_owner),'configs':[{'definition':e['definition'],'gap':e['gap'],'scheme':e['scheme'],'choices':e['choices'],'domains':{dom:{method:{k:v for k,v in z.items() if k in ['matched','full','prompts','failed_prompts','at_least_10','delta_vs_population','gap_to_oracle']} for method,z in m.items()} for dom,m in e['domains'].items()}} for e in all_results],'contrasts':contrasts,'limitations':output['limitations']}))
+          print('RESULT_JSON_END')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nhanes-reminder-budget
+          path: results/
