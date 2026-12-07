@@ -51,6 +51,35 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import Ridge
 from statsmodels.stats.multitest import multipletests
 dayrows=[]; daudit=[]; schemas=set()
+# Round 14: quantify simulated observation schedules relative to the dense minute-level HR reference.
+# This is measurement agreement, not validation of consumer devices or biological activity.
+sampling=[]; srng=np.random.default_rng(2026120714)
+def simulate_day(person,session,day,mn,vt1,vt2):
+ full=mn.hr.reindex(range(1440)).to_numpy(float)
+ for region,arr in [('day',full),('daytime',full[360:1380])]:
+  n=len(arr); valid=np.isfinite(arr)
+  if valid.mean()<.8:continue
+  for threshold_name,thr in [('VT1',vt1),('VT2',vt2),('VT1_minus5',vt1-5),('VT1_plus5',vt1+5)]:
+   ref=float(np.mean(arr[valid]>thr)*n)
+   for k in (2,5,10,15,30,60):
+    # All phase offsets, sampled without looking at HR or missingness.
+    regular=np.arange(n).reshape(-1,k).T if n%k==0 else None
+    if regular is None:continue
+    offsets=srng.integers(0,k,size=(100,n//k))+np.arange(0,n,k)[None,:]
+    for mode,ix in [('periodic_all_phases',regular),('stratified_random',offsets)]:
+     vals=arr[ix]; good=np.isfinite(vals); count=good.sum(axis=1)
+     eligible=count>=.75*ix.shape[1]
+     if not eligible.any():continue
+     est=(vals[eligible]>thr).sum(axis=1)/count[eligible]*n
+     errors=est-ref
+     # Empirical expected error over each schedule's phase/randomization.
+     rr=dict(person=person,session=session,day=day,region=region,threshold=threshold_name,interval=k,mode=mode,reference=ref,coverage=float(valid.mean()),schedule_coverage=float(eligible.mean()),bias=float(errors.mean()),mae=float(np.abs(errors).mean()),rmse2=float(np.mean(errors**2)),within5=float((np.abs(errors)<=5).mean()),within10=float((np.abs(errors)<=10).mean()),p90_abs=float(np.quantile(np.abs(errors),.9)),zero_when_positive=float((est==0).mean()) if ref>=5 else np.nan)
+     for cut in (10,30):
+      rr[f'disagree{cut}']=float(((est>=cut)!=(ref>=cut)).mean())
+      rr[f'fn{cut}']=float((est<cut).mean()) if ref>=cut else np.nan
+      rr[f'fp{cut}']=float((est>=cut).mean()) if ref<cut else np.nan
+     sampling.append(rr)
+
 def get_verified(f,key):
  p=f/Path(key).name
  if key not in manifest: raise ValueError('not in manifest')
@@ -131,6 +160,7 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
      t=day+int(m)*M
      if ((iv.st<=t)&(iv.en>t)).any():logged+=int(mn.loc[m,'hr']>vt1)
    dayrows.append(dict(person=person,session=s,day=day,steps=float(row.steps),dose=above,dose2=above2,awake=awake_dose,hr_minutes=len(mn),cgm_bins=len(gg),cv=100*float(gg.std(ddof=1)/gg.mean()),mean=float(gg.mean()),carbs=carbs,mealcount=len(mm),weekend=int(day.weekday()>=5),activity_minutes=mins,nonwalk_minutes=nonwalk if ac else np.nan,logged_dose=logged if ac else np.nan,observed_vt1=int((mn.hr>vt1).sum()),observed_vt2=int((mn.hr>vt2).sum()),dose_minus5=float((mn.hr>vt1-5).mean()*1440),dose_plus5=float((mn.hr>vt1+5).mean()*1440)))
+   simulate_day(person,s,day,mn,vt1,vt2)
    daudit.append('included')
  except Exception as e:daudit.append('session '+type(e).__name__+': '+str(e)[:100])
 print('R12 STEPS SCHEMAS:',json.dumps([list(x) for x in sorted(schemas)]))
@@ -307,6 +337,44 @@ if fit13:
  t=pd.DataFrame(fit13);t['holm']=multipletests(t.p,method='holm')[1];t.to_csv(out/'daily_activity_context_r13.csv',index=False);print('R13 ACTIVITY CONTEXT:');print(t.to_string(index=False))
 
 # Public artifact aggregate only.
+
+# R14: aggregate results only, participant-equal weighting and participant-level bootstrap.
+ss=pd.DataFrame(sampling)
+if not ss.empty:
+ ss=ss.merge(dd[['person','session','day']],on=['person','session','day'],how='inner',validate='many_to_one')
+ print('R14 SAMPLE:',json.dumps({'people':ss.person.nunique(),'days':ss[['person','day']].drop_duplicates().shape[0]}))
+ metrics=['schedule_coverage','bias','mae','rmse2','within5','within10','p90_abs','zero_when_positive','disagree10','disagree30','fn10','fn30','fp10','fp30']
+ table=[]
+ for subset,frame in [('all',ss),('coverage95',ss[ss.coverage>=.95]),('reference_at_least10',ss[ss.reference>=10])]:
+  for key,gp in frame.groupby(['region','threshold','interval','mode']):
+   pp=gp.groupby('person')[metrics].mean()
+   for metric in metrics:
+    vv=pp[metric].dropna().to_numpy()
+    if len(vv)<8:continue
+    vals=ci_mean(vv)
+    if metric=='rmse2': vals=np.sqrt(np.maximum(vals,0)).tolist()
+    table.append(dict(subset=subset,region=key[0],threshold=key[1],interval=key[2],mode=key[3],metric='rmse' if metric=='rmse2' else metric,people=len(vv),days=int(gp[metric].notna().sum()),mean=vals[0],lo=vals[1],hi=vals[2]))
+ tt=pd.DataFrame(table);tt.to_csv(out/'sampling_r14.csv',index=False)
+ sel=tt[(tt.subset=='all')&(tt.region=='day')&(tt.threshold=='VT1')&(tt.metric.isin(['mae','within5','disagree30','fn30','zero_when_positive','schedule_coverage']))]
+ print('R14 MAIN:');print(sel.to_string(index=False))
+ print('R14 SENSITIVITY:');print(tt[(tt.region=='day')&(tt.mode=='periodic_all_phases')&(tt.metric=='mae')].to_string(index=False))
+ # Matched random versus systematic on identical person-days, metrics and threshold.
+ pri=ss[(ss.region=='day')&(ss.threshold=='VT1')]
+ pi=pri.pivot(index=['person','session','day','interval'],columns='mode',values='mae').dropna().reset_index()
+ dif=[]
+ for k,gp in pi.groupby('interval'):
+  delta=(gp.periodic_all_phases-gp.stratified_random).groupby(gp.person).mean()
+  v=ci_mean(delta);dif.append(dict(interval=k,people=len(delta),days=len(gp),random_mae_improvement=v[0],lo=v[1],hi=v[2]))
+ pd.DataFrame(dif).to_csv(out/'sampling_strategy_r14.csv',index=False);print('R14 STRATEGY:');print(pd.DataFrame(dif).to_string(index=False))
+ # Proposed accuracy targets, expressly not clinical thresholds: 90% of phase-specific estimates
+ # within 5 minutes and <=5% discordance for 30-minute exposure, using lower/upper CIs.
+ grid=tt[(tt.subset=='all')&(tt.region=='day')&(tt.threshold=='VT1')&(tt.mode=='periodic_all_phases')]
+ targets=[]
+ for k in (2,5,10,15,30,60):
+  a=grid[(grid.interval==k)&(grid.metric=='within5')];b=grid[(grid.interval==k)&(grid.metric=='disagree30')]
+  if len(a) and len(b):targets.append(dict(interval=k,within5=float(a.iloc[0]['mean']),lower=float(a.iloc[0].lo),discordance=float(b.iloc[0]['mean']),upper=float(b.iloc[0].hi),meets=bool(a.iloc[0].lo>=.9 and b.iloc[0].hi<=.05)))
+ print('R14 DESIGN TARGETS:',json.dumps(targets))
+else:print('R14 NO SAMPLING RECORDS')
 sys.exit(0)
 
 accfiles={k for k in manifest if k.endswith('_ACC.h5')}
