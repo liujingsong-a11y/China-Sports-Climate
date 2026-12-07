@@ -1,0 +1,81 @@
+name: VR feature validation
+on:
+  push:
+    paths: ['.github/workflows/vr-fnirs-feature-validation.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: vr-fnirs-network
+          run-id: 47844504290
+          github-token: ${{ github.token }}
+          path: input
+      - run: pip install numpy pandas scipy
+      - name: Joint validation
+        run: |
+          mkdir results
+          OPENBLAS_NUM_THREADS=1 python - <<'PY'
+          import pathlib,numpy as np,pandas as pd
+          from scipy.stats import spearmanr
+          rng=np.random.default_rng(20261208)
+          d=pd.read_csv(next(pathlib.Path('input').rglob('network_features.csv')))
+          keys=['band','species','mode','metric']
+          w=d.pivot(index=['subject','group','session'],columns=keys,values='value').sort_index(axis=1)
+          pre=w.xs('ses-pre',level='session');post=w.xs('ses-post',level='session')
+          ids=pre.index.intersection(post.index);pre=pre.loc[ids];post=post.loc[ids]
+          good=np.isfinite(pre).all(axis=1)&np.isfinite(post).all(axis=1)
+          pre=pre.loc[good];post=post.loc[good]
+          excl=['sub-control09','sub-vr13','sub-control03','sub-traditional07','sub-traditional06']
+          cols=pre.columns
+          controls=pre.index.get_level_values('group')=='control'
+          reliability=[]
+          for sp,mode,metric in sorted(set((c[1],c[2],c[3]) for c in cols)):
+              a=('wide',sp,mode,metric);b=('narrow',sp,mode,metric)
+              if a not in cols or b not in cols:continue
+              delta=post-pre
+              def rho(x,y):
+                  return float(spearmanr(x,y).statistic)
+              reliability.append(dict(species=sp,mode=mode,metric=metric,n=len(pre),cross_band_pre=rho(pre[a],pre[b]),cross_band_post=rho(post[a],post[b]),cross_band_change=rho(delta[a],delta[b]),control_n=int(controls.sum()),control_pre_post_wide=rho(pre.loc[controls,a],post.loc[controls,a]),control_pre_post_narrow=rho(pre.loc[controls,b],post.loc[controls,b])))
+          rel=pd.DataFrame(reliability);rel.to_csv('results/consistency.csv',index=False)
+          print('CONSISTENCY',rel.to_string(index=False))
+          out=[]
+          for strict in [False,True]:
+              mask=pre.index.get_level_values('group').isin(['vr','traditional'])
+              if strict:mask &= ~pre.index.get_level_values('subject').isin(excl)
+              p=pre.loc[mask].to_numpy(); y=post.loc[mask].to_numpy(); g=(pre.index[mask].get_level_values('group')=='vr').astype(float)
+              n=len(g)
+              sd=p.std(axis=0,ddof=1); assert (sd>0).all()
+              p=(p-p.mean(axis=0))/sd;y=(y-pre.loc[mask].to_numpy().mean(axis=0))/sd
+              # Residualize both outcome and treatment with respect to each feature's baseline.
+              pc=p-p.mean(axis=0);yc=y-y.mean(axis=0);den=(pc*pc).sum(axis=0)
+              yr=yc-pc*(pc*yc).sum(axis=0)/den
+              def stat(g):
+                  gc=g-g.mean(); gr=gc[:,None]-pc*(pc*gc[:,None]).sum(axis=0)/den
+                  ss=(gr*gr).sum(axis=0)
+                  beta=(gr*yr).sum(axis=0)/ss
+                  err=yr-gr*beta
+                  se=np.sqrt((err*err).sum(axis=0)/(n-3)/ss)
+                  return beta,beta/se
+              beta,t=stat(g)
+              perm=np.array([stat(rng.permutation(g))[1] for _ in range(9999)])
+              maxabs=np.abs(perm).max(axis=1)
+              raw=(1+(np.abs(perm)>=np.abs(t)).sum(axis=0))/10000
+              adjusted=(1+(maxabs[:,None]>=np.abs(t)).sum(axis=0))/10000
+              for j,(band,sp,mode,metric) in enumerate(cols):
+                  out.append(dict(strict=strict,n=n,band=band,species=sp,mode=mode,metric=metric,baseline_sd_effect=beta[j],t=t[j],permutation_p=raw[j],maxT_p=adjusted[j]))
+          o=pd.DataFrame(out);o.to_csv('results/maxT.csv',index=False)
+          print('MAXT RESULTS',o.sort_values('permutation_p').head(20).to_string(index=False))
+          print('TOTAL',len(o),'adjusted significant',sum(o.maxT_p<.05))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vr-feature-validation
+          path: results/
