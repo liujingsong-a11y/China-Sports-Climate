@@ -47,19 +47,22 @@ for file in sorted(files):
  # Only labelled contiguous protocol bouts with a single reference steady-state EE value.
  d=d[d.label.isin(['sit','stand','walk','run','bicycle'])].copy()
  if d.empty:continue
- t=d.timestamp.astype('int64').to_numpy()/1e9
+ # Arrow timestamp[us] is not nanoseconds. Convert differences using datetime semantics.
+ d['seconds']=(pd.to_datetime(d.timestamp,utc=True)-pd.to_datetime(d.timestamp.iloc[0],utc=True)).dt.total_seconds()
+ t=d.seconds.to_numpy(float)
+ assert .009<=np.median(np.diff(t))<=.011, 'unexpected sampling interval'
  dt=np.diff(t,prepend=t[0]-1)
  key=d[['label','variant','speed_kph','power_w','incline_pct']].astype(str).agg('|'.join,axis=1)
  d['bout']=(key.ne(key.shift()).to_numpy()|(dt>2)|(dt<=0)).cumsum()
- n0=len(rows);bad=0
+ n0=len(rows);bad=0;reasons={'duration':0,'EE':0,'ACC':0}
  for _,v in d.groupby('bout',sort=False):
-  ts=v.timestamp.astype('int64').to_numpy()/1e9
+  ts=v.seconds.to_numpy(float)
   duration=ts[-1]-ts[0]
-  if not 350<=duration<=365:bad+=1;continue
+  if not 350<=duration<=365:bad+=1;reasons['duration']+=1;continue
   # Check the final 180 s separately, matching the source calorimetry summary.
   tail=(ts>=ts[0]+180)&(ts<ts[0]+360)
   e=v.loc[tail,'ee_kcal_min_kg'].dropna().to_numpy()
-  if len(e)<.9*180*100 or np.ptp(e)>1e-7 or not .005<=e[0]<=.5:bad+=1;continue
+  if len(e)<.9*180*100 or np.ptp(e)>1e-7 or not .005<=e[0]<=.5:bad+=1;reasons['EE']+=1;continue
   X=v[['acc_x','acc_y','acc_z']].to_numpy(float)
   fs=[];start=ts[0]+180;end=ts[0]+360
   for u in np.arange(start,end,5):
@@ -67,14 +70,16 @@ for file in sorted(files):
    if len(x)<490 or len(x)>510 or not np.isfinite(x).all():continue
    if np.max(abs(np.diff(ts[l:r])-.01))>.003:continue
    fs.append(featurize(x))
-  if len(fs)<30:bad+=1;continue
+  if len(fs)<30:bad+=1;reasons['ACC']+=1;continue
   f=np.mean(fs,axis=0);f[:5]=np.log1p(f[:5])
   rows.append(dict(person=sid,split=split,activity=v.label.iloc[0],ee=float(e[0]),**dict(zip(mag+['jerk','lp5']+freq,f))))
- audit.append(dict(split=split,stages=len(rows)-n0,rejected=bad))
+ audit.append(dict(split=split,stages=len(rows)-n0,rejected=bad,**reasons))
  print('LENDT QC:',len(audit),audit[-1],flush=True)
  # HF cache contains only public research data; never attach it to artifact.
  Path(p).unlink(missing_ok=True)
 q=pd.DataFrame(rows);a=pd.DataFrame(audit)
+print('LENDT REJECTION AUDIT:',a.groupby('split')[['duration','EE','ACC']].sum().to_string(),flush=True)
+if q.empty:raise RuntimeError('No valid stages; see rejection audit')
 print('LENDT SAMPLE:',q.groupby('split').agg(people=('person','nunique'),stages=('person','size')).to_string())
 print('LENDT QC TOTAL:',a.groupby('split')[['stages','rejected']].sum().to_string())
 assert q[q.split=='train'].person.nunique()>=40 and q[q.split=='test'].person.nunique()>=15
