@@ -1,6 +1,6 @@
 """External construct replication: PAMAP2, DOI 10.24432/C5NW2H, CC BY 4.0.
 No VT1, true step count, or free-living daily endpoint in this cohort.
-Analyze fixed 60 s blocks after excluding first 30 s and final 10 s per activity bout.
+Analyze fixed 30 s blocks after excluding first 20 s and final 10 s per activity bout.
 Compare within-participant associations, not a transferred daily classifier.
 """
 import sys, zipfile, io, re, json, hashlib
@@ -40,20 +40,20 @@ with zipfile.ZipFile(src) as z:
   person=re.search(r'subject(\d+)',name,re.I).group(1);session='optional' if 'optional/' in name.lower() else 'protocol'
   a=pd.read_csv(io.BytesIO(data),sep=r'\s+',header=None,usecols=[0,1,2,21,22,23])
   a.columns=['t','activity','hr','x','y','z']
-  a['bout']=(a.activity.ne(a.activity.shift())|a.t.diff().gt(.025)|a.t.diff().le(0)).cumsum()
-  # Timestamp jumps split bouts. Sensor HR remains sparse, no interpolation across gaps.
+  a['bout']=(a.activity.ne(a.activity.shift())|a.t.diff().le(0)).cumsum()
+  # Activity changes define bouts. Gaps are checked within each five-second feature window; no HR interpolation.
   for _,q in a.groupby('bout',sort=False):
    activity=int(q.activity.iloc[0]);duration=q.t.iloc[-1]-q.t.iloc[0]
-   if activity==0 or duration<100:continue
-   start=q.t.iloc[0]+30;end=q.t.iloc[-1]-10
-   for t in np.arange(start,end-60+.001,60):
-    v=q[(q.t>=t)&(q.t<t+60)]
+   if activity==0 or duration<60:continue
+   start=q.t.iloc[0]+20;end=q.t.iloc[-1]-10
+   for t in np.arange(start,end-30+.001,30):
+    v=q[(q.t>=t)&(q.t<t+30)]
     hr=v.hr.dropna();hr=hr[hr.between(35,220)]
-    if len(hr)<60 or hr.index.size<60:continue
+    if len(hr)<30:continue
     # Require HR coverage in every 15-second quadrant.
-    if min(((v.loc[hr.index,'t']>=t+j)&(v.loc[hr.index,'t']<t+j+15)).sum() for j in (0,15,30,45))<10:continue
+    if min(((v.loc[hr.index,'t']>=t+j)&(v.loc[hr.index,'t']<t+j+10)).sum() for j in (0,10,20))<5:continue
     features=[]
-    for u in np.arange(t,t+60,5):
+    for u in np.arange(t,t+30,5):
      w=v[(v.t>=u)&(v.t<u+5)]
      if len(w)<490 or not np.isfinite(w[['x','y','z']]).all().all():continue
      if np.max(np.abs(np.diff(w.t)-.01))>.003:continue
@@ -66,7 +66,7 @@ with zipfile.ZipFile(src) as z:
      wd=resample_poly(x,1,4,axis=0)
      j25=np.sqrt(np.mean(np.sum(np.diff(wd[12:-12],axis=0)**2,axis=1)))*25
      features.append([rms,np.mean(np.abs(norm-norm.mean())),np.maximum(norm-9.80665,0).mean(),jerk,jlp,j25])
-    if len(features)<10:continue
+    if len(features)<5:continue
     f=np.mean(features,axis=0)
     rows.append(dict(person=person,session=session,activity=activity,hr=float(hr.median()),**dict(zip(['rms','mad','enmo','jerk','jerk_lp10','jerk_25hz'],np.log1p(f)))))
   audit.append(dict(person=person,session=session,rows=len(a)))
