@@ -1,0 +1,31 @@
+name: D1NAMO harmonized HR replication
+on:
+  push:
+    branches: [but-cgm-recovery]
+    paths:
+      - 'external_validation/d1namo_minute.py'
+      - '.github/workflows/d1namo-minute.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<3' 'pandas>=2.2,<3' scipy 'scikit-learn>=1.7,<2' statsmodels requests
+      - run: python external_validation/d1namo_minute.py results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: d1namo-minute-results
+          path: results/
+          if-no-files-found: warn
