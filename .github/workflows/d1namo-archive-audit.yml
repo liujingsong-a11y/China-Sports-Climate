@@ -1,0 +1,27 @@
+name: D1NAMO archive integrity and schema audit
+on:
+  push:
+    branches: [but-cgm-recovery]
+    paths:
+      - 'external_validation/d1namo_archive_audit.py'
+      - '.github/workflows/d1namo-archive-audit.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests
+      - run: python external_validation/d1namo_archive_audit.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: d1namo-archive-audit
+          path: results/d1namo/
+          if-no-files-found: warn
