@@ -1386,6 +1386,125 @@ for name,rows in [('subgroups',rows23),('heterogeneity',het23),('within_person',
   elif name=='subgroups':print(t[(t.cutoff==20)&(t['sample'].isin(['all','mixed_people','logged_days']))].to_string(index=False))
   else:print(t.to_string(index=False))
 
+
+# R24: incremental validity conditional on mature magnitude features, not merely superiority to steps.
+# Exploratory follow-up motivated by R21-23, not prospective registration.
+from sklearn.linear_model import Ridge
+rng24=np.random.default_rng(2026120824)
+rows24=[];cmp24=[];diag24=[];reg24=[];reps24=[]
+before24=len(r17)
+for label,target,rms,mad,jr,jl,j25 in [
+ ('joint_scaled','r22__joint_dose','r22__joint_rms','r22__joint_mad','r22__joint_jerk','r22__joint_jerk_lp10','r22__joint_jerk_25hz'),
+ ('joint_observed','r22__joint_observed','r22__joint_rms','r22__joint_mad','r22__joint_jerk','r22__joint_jerk_lp10','r22__joint_jerk_25hz'),
+ ('daily','dose','acc','r21__mad_norm','logjerk','r21__jerk_lp10','r21__jerk_25hz')]:
+ controls=['logsteps',rms,mad,'logactivity','lognonwalk','weekend']
+ z=q22.dropna(subset=[target,jr,jl,j25]+controls).reset_index(drop=True).copy()
+ g=z.person.to_numpy()
+ if len(np.unique(g))<20:continue
+ z['r24_log_target']=np.log1p(z[target])
+ # VIF conditional on subject fixed effects; partial R2 and residual-SD association.
+ for k in [jr,jl,j25]:
+  for spec,cs in [('magnitude',[rms,mad]),('counts_magnitude',['logsteps',rms,mad]),('full',controls)]:
+   y=z.r24_log_target.to_numpy();X=z[[k]+cs].to_numpy(float)
+   X=X-pd.DataFrame(X).groupby(g).transform('mean').to_numpy()
+   y=y-pd.Series(y).groupby(g).transform('mean').to_numpy()
+   sd=np.sqrt(np.mean(X**2,axis=0));keep=sd>1e-10
+   if not keep[0]:continue
+   X=X[:,keep]/sd[keep]
+   j=X[:,0];C=X[:,1:]
+   res=j-C@np.linalg.lstsq(C,j,rcond=None)[0]
+   yr=y-C@np.linalg.lstsq(C,y,rcond=None)[0]
+   den=res@res
+   if den<1e-8:continue
+   beta=res@yr/den;vif=(j@j)/den
+   pr2=(res@yr)**2/(den*(yr@yr)) if yr@yr>1e-10 else np.nan
+   # leave-one-participant-out refit with fixed overall scale, diagnostic only
+   loo=[]
+   for person in np.unique(g):
+    ii=g!=person
+    loo.append(np.linalg.lstsq(X[ii],y[ii],rcond=None)[0][0])
+   diag24.append(dict(sample=label,feature=k,controls=spec,people=len(np.unique(g)),days=len(z),vif=vif,partial_r2=pr2,beta=beta,residual_sd_beta=beta/np.sqrt(vif),loo_min=min(loo),loo_max=max(loo),loo_positive=float(np.mean(np.array(loo)>0))))
+   # Primary cluster-robust FE model; wild bootstrap restricted to the focal full controls.
+   if spec=='full':
+    model17(z,'R24_'+label,'r24_log_target',k,cs,tag='primary',wild=True)
+    model17(z,'R24_'+label,'r24_log_target',k,cs,tag='equal_person',equal=True)
+ # Identical outer folds across baseline and augmented models.
+ bases={'magnitude':[rms,mad],'steps_magnitude':['logsteps',rms,mad],'full':controls}
+ sets={**bases}
+ for b,cols in bases.items():
+  for name,x in [('raw',jr),('lp10',jl),('25hz',j25)]:sets[b+'_'+name]=cols+[x]
+ w,W,n=draw_weights19(g,B=5000)
+ for cut in (10,20,30):
+  y=(z[target].to_numpy()>=cut).astype(int)
+  if min(y.sum(),len(y)-y.sum())<20:continue
+  oo={k:crossfit20(z,y,g,cols,seed=20) for k,cols in sets.items()}
+  stats={}
+  for k,o in oo.items():
+   m=metrics20(y,o['cal'],g,o['dec'])
+   rows24.append(dict(sample=label,cutoff=cut,model=k,people=n,days=len(z),positive=int(y.sum()),raw_auc=roc_auc_score(y,o['raw'],sample_weight=w),**m))
+   stats[k]={}
+   for typ in ('cal','raw'):
+    stats[k][typ]=auc_boot19(y,o[typ],w,W)
+  for b in bases:
+   for variant in ('raw','lp10','25hz'):
+    k=b+'_'+variant
+    for typ in ('AUC_cal','AUC_raw','Brier','within_AUC'):
+     if typ.startswith('AUC'):
+      key=typ.split('_')[1];pa,aa=stats[k][key];pb,bb=stats[b][key];point=pa-pb;draw=aa-bb
+     elif typ=='Brier':point,draw=avg_boot19((y-oo[b]['cal'])**2-(y-oo[k]['cal'])**2,w,W)
+     else:
+      v=(within20(y,oo[k]['cal'],g)-within20(y,oo[b]['cal'],g)).dropna().to_numpy()
+      if len(v)<5:continue
+      point=float(v.mean());draw=rng24.choice(v,(5000,len(v)),replace=True).mean(axis=1)
+     r=diffrow23(point,draw)
+     if r:cmp24.append(dict(sample=label,cutoff=cut,model=k,reference=b,metric=typ,**r))
+  if cut==20 and label=='joint_scaled':
+   for seed in (13,57,91):
+    for k in ('steps_magnitude','steps_magnitude_raw','steps_magnitude_lp10','steps_magnitude_25hz','full','full_raw','full_lp10','full_25hz'):
+     o=crossfit20(z,y,g,sets[k],seed)
+     reps24.append(dict(seed=seed,model=k,**metrics20(y,o['cal'],g,o['dec'])))
+ # Continuous minutes: no dichotomization. Nested grouped Ridge tuning, direct target, nonnegative clip.
+ y=z[target].to_numpy(float)
+ errors={}
+ for k,cols in sets.items():
+  pred=np.full(len(z),np.nan)
+  for tr,te in GroupKFold(n_splits=5,shuffle=True,random_state=20).split(z,y,g):
+   cand=[]
+   for a in (.1,1.,10.,100.):
+    ip=np.full(len(tr),np.nan)
+    for it,iv in GroupKFold(n_splits=4,shuffle=True,random_state=20).split(z.iloc[tr],y[tr],g[tr]):
+     m=make_pipeline(StandardScaler(),Ridge(alpha=a));tt=tr[it]
+     m.fit(z.iloc[tt][cols],y[tt],ridge__sample_weight=weights20(g[tt])/weights20(g[tt]).mean())
+     ip[iv]=np.clip(m.predict(z.iloc[tr[iv]][cols]),0,1440)
+    cand.append((np.average(abs(y[tr]-ip),weights=weights20(g[tr])),a))
+   a=min(cand)[1];m=make_pipeline(StandardScaler(),Ridge(alpha=a))
+   m.fit(z.iloc[tr][cols],y[tr],ridge__sample_weight=weights20(g[tr])/weights20(g[tr]).mean())
+   pred[te]=np.clip(m.predict(z.iloc[te][cols]),0,1440)
+  errors[k]=abs(y-pred)
+  r=interval19(avg_boot19(errors[k],w,W)[1])
+  reg24.append(dict(sample=label,model=k,people=n,days=len(z),mae=np.average(errors[k],weights=w),lo=r[0],hi=r[3]))
+ for b in bases:
+  for variant in ('raw','lp10','25hz'):
+   k=b+'_'+variant;point,draw=avg_boot19(errors[b]-errors[k],w,W)
+   r=diffrow23(point,draw)
+   if r:cmp24.append(dict(sample=label,cutoff=0,model=k,reference=b,metric='MAE_minutes',**r))
+if len(r17)>before24:
+ t=pd.DataFrame(r17[before24:]);t['holm_all']=multipletests(t.p,method='holm')[1]
+ ix=t.wild_p.notna()
+ if ix.any():t.loc[ix,'holm_wild']=multipletests(t.loc[ix,'wild_p'],method='holm')[1]
+ t.to_csv(out/'r24_FE.csv',index=False);print('R24 FE:');print(t.to_string(index=False))
+for name,ls in [('models',rows24),('incremental',cmp24),('collinearity',diag24),('continuous',reg24),('repeat',reps24)]:
+ if not ls:continue
+ t=pd.DataFrame(ls)
+ if name=='incremental':
+  t['holm_all']=multipletests(t.p_boot,method='holm')[1]
+  # Focused family defined in this follow-up after earlier exploratory findings.
+  ix=(t['sample']=='joint_scaled')&(t.reference=='steps_magnitude')&(((t.cutoff==20)&(t.metric.isin(['AUC_cal','Brier'])))|(t.metric=='MAE_minutes'))
+  if ix.any():t.loc[ix,'holm_focal']=multipletests(t.loc[ix,'p_boot'],method='holm')[1]
+ t.to_csv(out/('r24_'+name+'.csv'),index=False);print('R24 '+name.upper()+':')
+ if name in ('models','incremental'):print(t[(t['sample']=='joint_scaled')&t.cutoff.isin([0,20])].to_string(index=False))
+ else:print(t.to_string(index=False))
+
 sys.exit(0)
 
 # R15 analysis: inventory, next-calendar-day outcomes, group-aware nested validation.
