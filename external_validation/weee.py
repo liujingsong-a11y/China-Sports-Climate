@@ -106,7 +106,7 @@ with zipfile.ZipFile(src) as z:
      jlp=np.sqrt(np.mean(np.sum(np.diff(wf,axis=0)**2,axis=1)))*fs
      f.append([rms,mad,jerk,jlp])
     if len(f)<10:continue
-    rows.append(dict(person=person,site=site,vo2=float(vv.vo2.median()),**dict(zip(['rms','mad','jerk','jerk_lp5'],np.log1p(np.mean(f,axis=0))))))
+    rows.append(dict(person=person,site=site,window=int(s),vo2=float(vv.vo2.median()),**dict(zip(['rms','mad','jerk','jerk_lp5'],np.log1p(np.mean(f,axis=0))))))
    audit.append((person,site,'windows',len(rows)-n0))
 print('WEEE AUDIT:',audit,flush=True)
 d=pd.DataFrame(rows)
@@ -146,3 +146,121 @@ for name,v in [('correlations',corr),('independent',assoc),('contrasts',contrast
  t=pd.DataFrame(v)
  if len(t) and 'p' in t:t['holm_all']=multipletests(t.p,method='holm')[1]
  t.to_csv(out/('weee_'+name+'.csv'),index=False);print('WEEE '+name.upper()+':');print(t.to_string(index=False))
+
+
+# Extension: paired prediction contrasts, collinearity and strictly matched sensor-site tests.
+# Fixed out-of-fold predictions share training folds; bootstrap CIs conditional on these fits.
+from sklearn.model_selection import GroupKFold
+from scipy.stats import spearmanr
+rng=np.random.default_rng(2026120829)
+def summary_delta(v):
+ v=np.asarray(v,float);v=v[np.isfinite(v)]
+ a=ci(v)
+ return dict(n=len(v),estimate=a[0],lo=a[1],hi=a[2],p=exact(v),positive_fraction=float(np.mean(v>0)))
+common=d.pivot(index=['person','window','vo2'],columns='site',values=['rms','mad','jerk','jerk_lp5']).dropna().reset_index()
+print('WEEE MATCHED SITE AUDIT:',dict(people=int(common['person'].nunique()),windows=len(common)))
+matched=d.merge(common[['person','window']].set_axis(['person','window'],axis=1),on=['person','window'])
+# Read documented activity starts; do not align by maximizing physiological correlations.
+stage_cols=['Start_Sit','Start_Stand','Start_Cycle1','Start_Cycle2','Start_Run1','Start_Run2']
+with zipfile.ZipFile(src) as z:
+ n=next(n for n in z.namelist() if n.lower().endswith('/study_information.csv'))
+ info=read(z,n)
+stages={}
+for _,r in info.iterrows():
+ person=str(r['Participant']).strip().upper()
+ if re.fullmatch(r'\d+(?:\.0)?',person):person='P%02d'%int(float(person))
+ elif re.fullmatch(r'P\d+',person):person='P%02d'%int(person[1:])
+ ts=numeric_time(pd.Series([r.get(k) for k in stage_cols]))
+ if ts is None or not np.isfinite(ts).all() or np.any(np.diff(ts)<60):continue
+ stages[person]=ts
+def stage_of(r):
+ ts=stages.get(r.person)
+ if ts is None:return None
+ k=np.searchsorted(ts,r.window,side='right')-1
+ # last block bounded by protocol recording end; 90s wash-in and no crossing next start
+ if k<0 or r.window<ts[k]+90 or (k+1<len(ts) and r.window+60>ts[k+1]):return None
+ return stage_cols[k].replace('Start_','')
+d['stage']=d.apply(stage_of,axis=1)
+print('WEEE STAGE AUDIT:',dict(documented_people=len(stages),labelled_people=d.loc[d.stage.notna(),'person'].nunique(),labelled_windows=int(d.stage.notna().sum()),stage_counts=d.stage.value_counts().to_dict()))
+matched=d.merge(common[['person','window']].set_axis(['person','window'],axis=1),on=['person','window'])
+predrows=[];tests=[];vifs=[];coeff=[];effects={}
+def model_error(q,cols,alpha):
+ q=q.reset_index(drop=True);y=q.vo2.to_numpy();g=q.person.to_numpy();p=np.full(len(q),np.nan)
+ for tr,te in LeaveOneGroupOut().split(q,y,g):
+  w=1/q.iloc[tr].groupby('person').person.transform('size').to_numpy()*len(tr)/len(np.unique(g[tr]))
+  if alpha=='nested':
+   xx=q.iloc[tr][cols].to_numpy();yy=y[tr];gg=g[tr]
+   losses=[]
+   for a in (.01,.1,1.,10.,100.):
+    ip=np.full(len(tr),np.nan)
+    for it,iv in GroupKFold(n_splits=min(5,len(np.unique(gg)))).split(xx,yy,gg):
+     m=make_pipeline(StandardScaler(),Ridge(alpha=a))
+     wi=1/pd.Series(gg[it]).map(pd.Series(gg[it]).value_counts()).to_numpy()*len(it)/len(np.unique(gg[it]))
+     m.fit(xx[it],yy[it],ridge__sample_weight=wi);ip[iv]=m.predict(xx[iv])
+    losses.append(pd.DataFrame(dict(person=gg,err=abs(yy-ip))).groupby('person').err.mean().mean())
+   a=(.01,.1,1.,10.,100.)[np.argmin(losses)]
+  else:a=alpha
+  m=make_pipeline(StandardScaler(),Ridge(alpha=a))
+  m.fit(q.iloc[tr][cols],y[tr],ridge__sample_weight=w)
+  p[te]=m.predict(q.iloc[te][cols])
+ return pd.DataFrame(dict(person=g,err=abs(y-p))).groupby('person').err.mean()
+sets={'rms':['rms'],'mad':['mad'],'rms_mad':['rms','mad'],'jerk':['jerk'],'lp5':['jerk_lp5'],'rms_jerk':['rms','jerk'],'rms_lp5':['rms','jerk_lp5'],'mad_jerk':['mad','jerk'],'rms_mad_jerk':['rms','mad','jerk']}
+for sample,data in [('all',d),('matched',matched),('steady_stage',d.dropna(subset=['stage']))]:
+ for site,q in data.groupby('site'):
+  if q.person.nunique()<8:continue
+  for alpha in (1.,'nested'):
+   errors={k:model_error(q,cols,alpha) for k,cols in sets.items()}
+   for k,e in errors.items():
+    a=ci(e);predrows.append(dict(sample=sample,site=site,alpha=alpha,model=k,n=len(e),mae=a[0],lo=a[1],hi=a[2]))
+   for k,b in [('rms_jerk','rms'),('rms_lp5','rms'),('mad_jerk','mad'),('rms_mad_jerk','rms_mad'),('jerk','rms'),('jerk','mad')]:
+    e=errors[b]-errors[k];r=summary_delta(e)
+    tests.append(dict(sample=sample,site=site,alpha=alpha,model=k,reference=b,metric='MAE_gain',relative_gain=float(e.mean()/errors[b].mean()),**r))
+    if sample=='matched':effects[(site,alpha,k,b)]=e
+  for adj in (['none','within_stage'] if sample=='steady_stage' else ['none']):
+   for k in ['jerk','jerk_lp5']:
+    for bs in [['rms'],['mad'],['rms','mad']]:
+     pp=[]
+     for p,v in q.groupby('person'):
+      w=v[['vo2']+bs+[k]].copy()
+      if adj=='within_stage':w=w-w.groupby(v.stage).transform('mean')
+      if len(w)<10:continue
+      X=w[bs+[k]].to_numpy();y=w.vo2.to_numpy();sd=X.std(axis=0)
+      if min(sd)<1e-9 or y.std()<1e-9:continue
+      X=(X-X.mean(axis=0))/sd;y=y-y.mean()
+      Z=X[:,:-1];j=X[:,-1];res=j-Z@np.linalg.lstsq(Z,j,rcond=None)[0]
+      yr=y-Z@np.linalg.lstsq(Z,y,rcond=None)[0]
+      den=float(res@res)
+      if den<1e-8:continue
+      vif=float(len(j)/den);beta=float(res@yr/den)
+      # residualized association uses one SD of the residual signal, not raw jerk.
+      residual_beta=beta*np.sqrt(den/len(j))
+      partial_r2=float((res@yr)**2/(den*(yr@yr))) if yr@yr>1e-12 else np.nan
+      pp.append(dict(person=p,vif=vif,beta=beta,residual_beta=residual_beta,partial_r2=partial_r2))
+     a=pd.DataFrame(pp)
+     if len(a)<5:continue
+     reference='+'.join(bs)
+     vifs.append(dict(sample=sample,site=site,adjustment=adj,feature=k,controls=reference,n=len(a),median_vif=a.vif.median(),max_vif=a.vif.max(),over5=int((a.vif>5).sum()),over10=int((a.vif>10).sum()),median_partial_r2=a.partial_r2.median()))
+     for sub,b in [('all',a),('vif_le_10',a[a.vif<=10]),('vif_le_5',a[a.vif<=5])]:
+      if len(b)<5:continue
+      for metric in ('beta','residual_beta'):
+       r=summary_delta(b[metric]);coeff.append(dict(sample=sample,site=site,adjustment=adj,feature=k,controls=reference,subset=sub,metric=metric,**r))
+# Same participants AND windows for direct site comparisons. Compare gains on same VO2 units.
+site_tests=[]
+for (site,alpha,k,b),w in effects.items():
+ if site!='wrist' or ('chest',alpha,k,b) not in effects:continue
+ z=pd.concat([w.rename('wrist'),effects[('chest',alpha,k,b)].rename('chest')],axis=1).dropna()
+ r=summary_delta(z.wrist-z.chest);site_tests.append(dict(alpha=alpha,model=k,reference=b,wrist_gain=z.wrist.mean(),chest_gain=z.chest.mean(),**r))
+for name,ls in [('paired_mae',tests),('nested_mae',predrows),('vif',vifs),('residual_associations',coeff),('matched_site_interaction',site_tests)]:
+ t=pd.DataFrame(ls)
+ if len(t) and 'p' in t:
+  t['holm_all']=multipletests(t.p,method='holm')[1]
+  if name=='paired_mae':
+   idx=(t['sample']=='all')&(t.site=='wrist')&(t.alpha.astype(str)=='1.0')&(t.model=='rms_jerk')&(t.reference=='rms')
+   if idx.any():t.loc[idx,'p_focal']=t.loc[idx,'p']
+ t.to_csv(out/('weee_'+name+'.csv'),index=False)
+ print('WEEE EXT '+name.upper()+':')
+ if name=='residual_associations':
+  print(t[(t['sample']=='all')&(t.metric=='residual_beta')&(t.subset.isin(['all','vif_le_5']))].to_string(index=False))
+ elif name=='paired_mae':
+  print(t[(t['sample'].isin(['all','steady_stage']))&(t.model.isin(['rms_jerk','rms_mad_jerk','mad_jerk']))].to_string(index=False))
+ else:print(t.to_string(index=False))
