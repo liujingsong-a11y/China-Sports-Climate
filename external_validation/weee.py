@@ -48,14 +48,19 @@ with zipfile.ZipFile(src) as z:
  for person in people:
   nn=[n for n in names if re.search(r'(?:^|/)'+person+r'/',n,re.I)]
   vo=[n for n in nn if re.search(r'/VO2/.*DataAverage\.csv$',n,re.I)]
-  if len(vo)!=1:audit.append((person,'VO2 file count',len(vo)));continue
-  v=read(z,vo[0]); cols={key(c):c for c in v.columns}
-  yc=cols.get('vo2mlkgmin');tc=cols.get('time')
-  if not yc or not tc:audit.append((person,'VO2 columns',list(v.columns)));continue
-  t=numeric_time(v[tc])
-  if t is None:audit.append((person,'VO2 no absolute time'));continue
-  v=pd.DataFrame({'t':t,'vo2':pd.to_numeric(v[yc],errors='coerce')}).dropna()
-  v=v[v.vo2.between(1,100)].sort_values('t')
+  vv=[]
+  for vn in vo:
+   v=read(z,vn);cols={key(c):c for c in v.columns}
+   yc=cols.get('vo2mlkgmin');tc=cols.get('time')
+   if not yc or not tc:audit.append((person,'VO2 columns',list(v.columns)));continue
+   t=numeric_time(v[tc])
+   if t is None:audit.append((person,'VO2 no absolute time'));continue
+   vv.append(pd.DataFrame({'t':t,'vo2':pd.to_numeric(v[yc],errors='coerce')}).dropna())
+  if not vv:continue
+  v=pd.concat(vv,ignore_index=True)
+  v=v[v.vo2.between(1,100)]
+  # Duplicate exports: retain exact agreement, discard conflicting overlapping timestamps.
+  v=v[v.groupby('t').vo2.transform('nunique')==1].drop_duplicates('t').sort_values('t')
   if len(v)<60:continue
   # E4 raw 32 Hz: documented initial epoch then sampling frequency then axis samples.
   e=[n for n in nn if re.search(r'/E4/ACC\.csv$',n,re.I)]
@@ -72,10 +77,10 @@ with zipfile.ZipFile(src) as z:
    if not re.search(r'/ZEPHYR/.*acc.*\.csv$',n,re.I):continue
    a=read(z,n);cols={key(c):c for c in a.columns}
    tc=next((cols[k] for k in ('timestamp','time','times','datetime') if k in cols),None)
-   axes=next(([cols[k] for k in ks] for ks in [('x','y','z'),('ax','ay','az'),('accelx','accely','accelz'),('accelerometerx','accelerometery','accelerometerz')] if all(k in cols for k in ks)),None)
+   axes=next(([cols[k] for k in ks] for ks in [('x','y','z'),('ax','ay','az'),('accelx','accely','accelz'),('accelerometerx','accelerometery','accelerometerz'),('vertical','lateral','sagittal')] if all(k in cols for k in ks)),None)
    if not tc or not axes:audit.append((person,'Zephyr raw schema',list(a.columns)));continue
    t=numeric_time(a[tc])
-   if t is None or not .008<np.nanmedian(np.diff(t))<.012:audit.append((person,'Zephyr timing unverified'));continue
+   if t is None or not .008<np.nanmedian(np.diff(t))<.012:audit.append((person,'Zephyr timing unverified',str(a[tc].dtype),str(a[tc].iloc[0])[:30],str(a[tc].iloc[1])[:30]));continue
    sensors.append(('chest',100,t,a[axes].apply(pd.to_numeric,errors='coerce').to_numpy(float)))
   # E4/Zephyr and VO2 must overlap in recorded absolute time; never fit an offset to outcome.
   for site,fs,t,x in sensors:
