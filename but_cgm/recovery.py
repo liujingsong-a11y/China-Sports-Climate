@@ -167,7 +167,7 @@ def sleep_row(z,day):
    if 60<=val<=960:ret['sleep__duration_minutes']=val
    ret.pop('sleep__'+normkey(col),None)
  return ret
-def acc_day_features(f,s,day):
+def acc_day_features(f,s,day,mn22=None,vt22=None):
  key=f'{s}/{s}_{day:%Y-%m-%d}_ACC.h5'
  if key not in manifest:r15audit['ACC not listed']+=1;return {}
  try:
@@ -230,6 +230,21 @@ def acc_day_features(f,s,day):
    extras21['r21__jerk_p90']=float(np.log1p(np.quantile(jk,.90)))
    extras21['r21__jerk_daytime']=float(np.log1p(np.nanmean(z[4320:16560,1])))
    extras21['r21__jerk_night']=float(np.log1p(np.nanmean(z[:4320,1])))
+   # R22 matched minutes: require >=10 of 12 five-second ACC windows and a valid ECG minute.
+   if mn22 is not None and vt22 is not None:
+    minute_good=good.reshape(1440,12).sum(axis=1)>=10
+    shared=minute_good & np.isin(np.arange(1440),mn22.index.to_numpy())
+    ix=np.repeat(shared,12)&good
+    extras21['r22__joint_minutes']=int(shared.sum())
+    if shared.sum()>=.75*1440 and min(shared[k:k+360].sum() for k in (0,360,720,1080))>=.6*360:
+     hr=mn22.hr.reindex(np.arange(1440)).to_numpy()
+     extras21['r22__joint_dose']=float((hr[shared]>vt22).mean()*1440)
+     extras21['r22__joint_observed']=int((hr[shared]>vt22).sum())
+     extras21['r22__joint_rms']=float(np.log1p(np.mean(z[ix,0])))
+     extras21['r22__joint_jerk']=float(np.log1p(np.mean(z[ix,1])))
+     extras21['r22__joint_jerk_lp10']=float(np.log1p(np.mean(h[ix,4])))
+     extras21['r22__joint_jerk_25hz']=float(np.log1p(np.mean(h[ix,7])))
+     extras21['r22__joint_mad']=float(np.log1p(np.mean(h[ix,0])))
    return {**extras21,'acc__coverage':float(good.mean()),'acc__log_rms_mean':float(np.log1p(mv.mean())),'acc__log_rms_p90':float(np.log1p(np.quantile(mv,.9))),'acc__log_rms_median':float(np.log1p(np.median(mv))),'acc__rms_cv':float(mv.std()/max(mv.mean(),1e-9)),'acc__log_jerk_mean':float(np.log1p(jk.mean())),'acc__daytime_rms':float(np.log1p(np.nanmean(z[4320:16560,0]))),'acc__night_rms':float(np.log1p(np.nanmean(z[:4320,0])))}
  except Exception as e:r15audit['ACC '+type(e).__name__]+=1;return {}
 def hrv_features(hh):
@@ -324,20 +339,27 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
   if len(rr)!=1:daudit.append('CPET HR row');continue
   vt1,vt2,peak=[num(rr[c]).iloc[0] for c in ('VT1','VT2','VO2peak')]
   if not 30<vt1<vt2<peak<=220:daudit.append('CPET threshold invalid');continue
-  g=read(f/(s+'_CGM.csv'));g['t']=time(g.Timestamp);g['v']=num(g.Glycemia)
-  g=g.dropna(subset=['t','v']);g=g[g.v.between(2,25)].groupby('t').v.median().sort_index()
-  if g.empty:daudit.append('CGM missing');continue
-  meal=read(f/(s+'_meals.csv'));meal['t']=time(meal.Time);meal['c']=num(meal.Carbs)
-  a=read(f/(s+'_activities.csv'));a['st']=time(a.Date);a['en']=a.st+pd.to_timedelta(a.Duration,errors='coerce')
+  g=safe_read(f/(s+'_CGM.csv'))
+  if {'Timestamp','Glycemia'}.issubset(g.columns):
+   g['t']=time(g.Timestamp);g['v']=num(g.Glycemia);g=g.dropna(subset=['t','v']);g=g[g.v.between(2,25)].groupby('t').v.median().sort_index()
+  else:g=pd.Series([],index=pd.DatetimeIndex([]),dtype=float)
+  meal=safe_read(f/(s+'_meals.csv'))
+  if not {'Time','Carbs'}.issubset(meal.columns):meal=pd.DataFrame({'Time':pd.Series(dtype=str),'Carbs':pd.Series(dtype=float)})
+  meal['t']=time(meal.Time);meal['c']=num(meal.Carbs)
+  a=safe_read(f/(s+'_activities.csv'))
+  if not {'Date','Duration'}.issubset(a.columns):a=pd.DataFrame({'Date':pd.Series(dtype=str),'Duration':pd.Series(dtype=str)})
+  a['st']=time(a.Date);a['en']=a.st+pd.to_timedelta(a.Duration,errors='coerce')
   a=a.dropna(subset=['st','en']);a=a[a.en>a.st]
   ac=next((c for c in a if c.lower().strip() in ('activity','activity type','activity_type','type','sport','sport type','name','activity name')),None)
   sl=safe_read(f/(s+'_sleep.csv'))
   dm=safe_read(f/(s+'_daily_meal_summary.csv'))
   sb=static_row(person,s);cpb=cpet_row(cp)
+  hr_dates=sorted(pd.Timestamp(m.group(1)) for hp0 in f.glob(s+'_*_HR.csv') if (m:=re.search(r'_(\d{4}-\d{2}-\d{2})_HR\.csv$',hp0.name)))
+  if len(hr_dates)<3:daudit.append('insufficient HR dates');continue
   for _,row in stp.iterrows():
    day=row.day; end=day+pd.Timedelta(days=1)
-   # Do not extrapolate partial first/last recording dates.
-   if day<g.index.min().normalize()+pd.Timedelta(days=1) or day>=g.index.max().normalize():
+   old_boundary=bool(len(g) and day>=g.index.min().normalize()+pd.Timedelta(days=1) and day<g.index.max().normalize())
+   if not (hr_dates[0]<day<hr_dates[-1] or old_boundary):
     daudit.append('boundary day');continue
    hp=f/f'{s}_{day:%Y-%m-%d}_HR.csv'
    if not hp.exists():daudit.append('HR day unavailable');continue
@@ -354,8 +376,8 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
    gg=g.loc[(g.index>=day)&(g.index<end)]
    # Unique occupied 5-minute slots, not raw row count.
    gg=gg.groupby(gg.index.floor('5min')).median()
-   if len(gg)<.8*288 or min(((gg.index>=day+i*60*M)&(gg.index<day+(i+6)*60*M)).sum() for i in (0,6,12,18))<.6*72:
-    daudit.append('CGM coverage');continue
+   old_cgm=bool(old_boundary and len(gg)>=.8*288 and min(((gg.index>=day+i*60*M)&(gg.index<day+(i+6)*60*M)).sum() for i in (0,6,12,18))>=.6*72)
+   if not old_cgm:daudit.append('R22 retained without old CGM criterion')
    mm=meal[(meal.t>=day)&(meal.t<end)]
    carbs=float(mm.c.sum()) if len(mm)>0 and mm.c.notna().all() else np.nan
    # Heart-rate exposure in valid minutes, not a direct measure of work or PA.
@@ -379,7 +401,8 @@ for f in sorted(root.glob('[0-9][0-9][0-9][0-9][0-9][0-9]')):
    # Add every documented domain, retaining provenance in column prefixes.
    rec=dayrows[-1]
    rec.update(sb);rec.update(cpb);rec.update(question_row(person,s,day));rec.update(sleep_row(sl,day));rec.update(hrv_features(hh))
-   rec.update(acc_day_features(f,s,day))
+   rec['r22__old_cgm']=int(old_cgm)
+   rec.update(acc_day_features(f,s,day,mn,vt1))
    rec.update({'hr__mean':float(mn.hr.mean()),'hr__sd':float(mn.hr.std()),'hr__p95':float(mn.hr.quantile(.95)),'hr__night_clock_mean':float(mn.loc[mn.index<360,'hr'].mean()),'hr__vt1':float(vt1),'hr__vt2':float(vt2),'hr__peak':float(peak),'cgm__sd':float(gg.std()),'cgm__median':float(gg.median()),'cgm__p05':float(gg.quantile(.05)),'cgm__p95':float(gg.quantile(.95)),'cgm__mean_abs_diff':float(np.abs(np.diff(gg.to_numpy())[np.diff(gg.index.asi8)==300000000000]).mean()) if len(gg)>1 else np.nan})
    # Macronutrient summaries are preferred over arbitrary inferred units.
    dc=day_col(dm)
@@ -1184,6 +1207,40 @@ for name,rows in [('models',rows21),('contrasts',cmp21),('repeat',repeat21),('su
   t=pd.DataFrame(rows)
   if name=='contrasts':t['holm_all']=multipletests(t.p_boot,method='holm')[1]
   t.to_csv(out/('r21_'+name+'.csv'),index=False);print('R21 '+name.upper()+':');print(t.to_string(index=False))
+
+
+# R22: selection and temporal coverage sensitivity. Retain exact old CGM flag.
+# New analyses still require a valid step record for paired comparisons.
+# Compare original day-level and jointly observed ECG-ACC minutes.
+q22=z20.copy()
+print('R22 AUDIT:',json.dumps({'people':int(q22.person.nunique()),'days':len(q22),'old_CGM_days':int(q22.r22__old_cgm.sum()),'additional_days':int((q22.r22__old_cgm==0).sum()),'joint_days':int(q22.get('r22__joint_dose',pd.Series(np.nan,index=q22.index)).notna().sum())}))
+r22rows=[];r22cmp=[]
+for label,mask,target,sets in [
+ ('expanded',np.ones(len(q22),bool),'dose',{'steps':['logsteps'],'rms':['acc'],'jerk':['logjerk'],'mad':['r21__mad_norm'],'jerk_lp10':['r21__jerk_lp10'],'jerk_25hz':['r21__jerk_25hz']}),
+ ('old_CGM',q22.r22__old_cgm.to_numpy()==1,'dose',{'steps':['logsteps'],'rms':['acc'],'jerk':['logjerk'],'mad':['r21__mad_norm'],'jerk_lp10':['r21__jerk_lp10'],'jerk_25hz':['r21__jerk_25hz']}),
+ ('joint_minutes',q22.get('r22__joint_dose',pd.Series(np.nan,index=q22.index)).notna().to_numpy(),'r22__joint_dose',{'steps':['logsteps'],'rms':['r22__joint_rms'],'jerk':['r22__joint_jerk'],'mad':['r22__joint_mad'],'jerk_lp10':['r22__joint_jerk_lp10'],'jerk_25hz':['r22__joint_jerk_25hz']}),
+ ('joint_observed',q22.get('r22__joint_dose',pd.Series(np.nan,index=q22.index)).notna().to_numpy(),'r22__joint_observed',{'steps':['logsteps'],'rms':['r22__joint_rms'],'jerk':['r22__joint_jerk'],'mad':['r22__joint_mad'],'jerk_lp10':['r22__joint_jerk_lp10'],'jerk_25hz':['r22__joint_jerk_25hz']})]:
+ if target not in q22 or any(col not in q22 for cols in sets.values() for col in cols):continue
+ z=q22.loc[mask].dropna(subset=[target]+[col for cols in sets.values() for col in cols]).reset_index(drop=True)
+ g=z.person.to_numpy()
+ if len(np.unique(g))<20:continue
+ w,W,n=draw_weights19(g,B=5000)
+ for cut in (10,20,30):
+  y=(z[target].to_numpy()>=cut).astype(int)
+  if min(y.sum(),len(y)-y.sum())<20:continue
+  oo={}
+  for k,cols in sets.items():
+   a=crossfit20(z,y,g,cols,seed=20);oo[k]=a
+   r22rows.append(dict(sample=label,cutoff=cut,model=k,people=n,days=len(z),positive=int(y.sum()),**metrics20(y,a['cal'],g,a['dec'])))
+  for a,b in [('jerk','steps'),('jerk','rms'),('jerk','mad'),('jerk_lp10','rms'),('jerk_25hz','rms')]:
+   pa,ba=auc_boot19(y,oo[a]['cal'],w,W);pb,bb=auc_boot19(y,oo[b]['cal'],w,W)
+   d=ba-bb;ci=interval19(d);finite=d[np.isfinite(d)]
+   pv=min(1.,2*min((1+(finite<=0).sum())/(len(finite)+1),(1+(finite>=0).sum())/(len(finite)+1)))
+   r22cmp.append(dict(sample=label,cutoff=cut,model=a,reference=b,people=n,days=len(z),auc_difference=pa-pb,lo=ci[0],hi=ci[3],p_boot=pv))
+if r22rows:
+ t=pd.DataFrame(r22rows);t.to_csv(out/'r22_matched_coverage.csv',index=False);print('R22 MODELS:');print(t.to_string(index=False))
+if r22cmp:
+ t=pd.DataFrame(r22cmp);t['holm_all']=multipletests(t.p_boot,method='holm')[1];t.to_csv(out/'r22_contrasts.csv',index=False);print('R22 CONTRASTS:');print(t.to_string(index=False))
 
 sys.exit(0)
 
