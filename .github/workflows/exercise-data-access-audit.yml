@@ -1,4 +1,4 @@
-name: Exercise data access audit
+name: Experiment one verified download
 on:
   push:
     branches: [exercise-data-access-audit]
@@ -8,47 +8,77 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 20
     steps:
-      - name: Probe official data repositories
+      - name: Download and validate official replication archive
         shell: bash
         run: |
-          python - <<'PY'
-          import urllib.request, urllib.error, json, hashlib, tempfile, pathlib, re
+          python -u - <<'PY'
+          import urllib.request, json, hashlib, tempfile, pathlib, zipfile, time, collections
+          from urllib.parse import quote
+          LIMIT=1_000_000_000
           def get(url):
-              return urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent':'Research-reproducibility-audit/1.0'}), timeout=30)
-          print('Zenodo official API')
-          try:
-              with get('https://zenodo.org/api/records/18969189') as r:
-                  rec=json.load(r)
-              print('Title:',rec.get('metadata',{}).get('title'))
-              print('License:',rec.get('metadata',{}).get('license'))
-              print('Access:',rec.get('metadata',{}).get('access_right'))
-              for f in rec.get('files',[]):
-                  print('File:',f.get('key'),'size:',f.get('size'),'checksum:',f.get('checksum'))
-                  if rec.get('metadata',{}).get('access_right')=='open' and f.get('size',0)<=250_000_000:
+              return urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent':'Research-reproducibility-audit/1.0'}), timeout=90)
+          with get('https://zenodo.org/api/records/18969189') as r:
+              rec=json.load(r)
+          meta=rec['metadata']
+          print('TITLE:',meta.get('title'))
+          print('LICENSE:',meta.get('license'),'ACCESS:',meta.get('access_right'))
+          if meta.get('access_right')!='open':
+              raise RuntimeError('Record is not open access')
+          f=next(x for x in rec['files'] if x['key']=='NCDs 2018.zip')
+          size=int(f['size'])
+          expected=f['checksum']
+          print('EXPECTED_BYTES:',size,'EXPECTED_CHECKSUM:',expected)
+          if not 0<size<=LIMIT: raise ValueError('Archive exceeds configured size limit')
+          links=[f['links']['self'],'https://zenodo.org/records/18969189/files/'+quote(f['key'])+'?download=1']
+          out=pathlib.Path('audit-results')
+          out.mkdir(exist_ok=True)
+          with tempfile.TemporaryDirectory() as tmp:
+              dest=pathlib.Path(tmp)/'experiment-one.zip'
+              success=False
+              for url in links:
+                  if not url.startswith('https://zenodo.org/'): raise ValueError('Unexpected source host')
+                  for attempt in range(2):
                       try:
-                          link=f['links']['self']
-                          if not link.startswith('https://zenodo.org/'):
-                              raise ValueError('unexpected host')
+                          n=0
                           h=hashlib.md5()
-                          with tempfile.TemporaryFile() as temp, get(link) as r:
-                              n=0
+                          with get(url) as r, dest.open('wb') as w:
                               while chunk:=r.read(1024*1024):
                                   n+=len(chunk)
-                                  if n>250_000_000: raise ValueError('size limit')
-                                  temp.write(chunk)
-                                  h.update(chunk)
-                              print('Temporary download bytes:',n,'MD5 matches:',f.get('checksum')=='md5:'+h.hexdigest())
-                      except Exception as e: print('Download error:',type(e).__name__,str(e))
-          except Exception as e: print('Zenodo error:',type(e).__name__,str(e))
-          print('openICPSR official DOI and project page')
-          for url in ['https://doi.org/10.3886/E236946V1','https://www.openicpsr.org/openicpsr/project/236946/version/V1/view']:
-              try:
-                  with get(url) as r:
-                      body=r.read(2_000_000).decode('utf-8','replace')
-                      print('Status:',r.status,'final URL:',r.url)
-                      print('Page title:',re.search(r'<title[^>]*>(.*?)</title>',body,re.I|re.S).group(1).strip() if re.search(r'<title[^>]*>(.*?)</title>',body,re.I|re.S) else 'unavailable')
-                      print('Download links:',[x for x in re.findall(r'href=["\']([^"\']+)["\']',body,re.I) if 'download' in x.lower()][:15])
-              except Exception as e: print('openICPSR error:',type(e).__name__,str(e))
+                                  if n>LIMIT: raise ValueError('Size limit exceeded')
+                                  w.write(chunk); h.update(chunk)
+                          if n!=size or 'md5:'+h.hexdigest()!=expected:
+                              raise ValueError('Length or checksum mismatch')
+                          success=True
+                          break
+                      except Exception as e:
+                          print('ATTEMPT_FAILED:',attempt+1,type(e).__name__,str(e))
+                          time.sleep(2)
+                  if success: break
+              if not success: raise RuntimeError('No verified archive downloaded')
+              print('VERIFIED_DOWNLOAD_BYTES:',n,'MD5_MATCH: True')
+              with zipfile.ZipFile(dest) as z:
+                  entries=[i for i in z.infolist() if not i.is_dir()]
+                  if sum(i.file_size for i in entries)>8_000_000_000:
+                      raise ValueError('Uncompressed size exceeds audit limit')
+                  bad=z.testzip()
+                  if bad is not None: raise ValueError('ZIP CRC verification failed')
+                  counts=collections.Counter(pathlib.PurePosixPath(i.filename).suffix.lower() for i in entries)
+                  data_ext={'.dta','.csv','.sav','.rds','.parquet','.xlsx','.sas7bdat','.tab','.tsv'}
+                  manifest={'record':18969189,'bytes':n,'checksum':expected,'zip_crc_verified':True,'license':meta.get('license'),'file_count':len(entries),'extensions':dict(counts),'data_file_count':sum(counts[e] for e in data_ext)}
+                  print('AUDIT_SUMMARY:',json.dumps(manifest))
+                  if not manifest['data_file_count']: raise RuntimeError('No recognized data file in archive')
+                  # Report only archive metadata, not participant data.
+                  (out/'manifest.json').write_text(json.dumps(manifest,indent=2))
+                  for i in entries:
+                      if pathlib.PurePosixPath(i.filename).suffix.lower() in {'.do','.dta','.r','.py','.pdf','.txt'}:
+                          print('ARCHIVE_MEMBER:',i.filename,'BYTES:',i.file_size)
           PY
+      - name: Save non-sensitive audit summary
+        uses: actions/upload-artifact@v4
+        with:
+          name: experiment-one-download-audit
+          path: audit-results/manifest.json
+          retention-days: 30
+          if-no-files-found: error
