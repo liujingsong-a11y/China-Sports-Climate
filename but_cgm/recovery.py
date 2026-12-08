@@ -176,7 +176,7 @@ def acc_day_features(f,s,day,mn22=None,vt22=None):
    subprocess.run(['aws','s3','cp','--no-sign-request','s3://physionet-open/but-cgm/1.0.0/'+key,str(p),'--only-show-errors'],check=True)
    with p.open('rb') as ff:
     if hashlib.file_digest(ff,'sha256').hexdigest()!=manifest[key]:raise ValueError('ACC checksum')
-   v=[]; v21=[]
+   v=[]; v21=[]; v26=[]
    from scipy.signal import butter, sosfiltfilt, resample_poly
    sos21={hz:butter(4,hz,fs=100,output='sos') for hz in (5,10,20)}
    with h5py.File(p,'r') as ff:
@@ -196,6 +196,13 @@ def acc_day_features(f,s,day,mn22=None,vt22=None):
       nm=np.linalg.norm(w,axis=2).mean(axis=1)
       z[ok]=np.column_stack([rm,jk,nm]);z[z[:,2]<=0]=np.nan
      v.append(z)
+     # R26: candidate physical-unit scales audited from recording median; no outcome-dependent selection.
+     en=np.full((len(a),3),np.nan)
+     if len(w):
+      norms=np.linalg.norm(w,axis=2)
+      for k,scale in enumerate((1.,9.80665,1000.)):
+       en[ok,k]=np.maximum(norms/scale-1.,0).mean(axis=1)*1000.
+     v26.append(en)
      # Common valid 5 s windows; zero-phase filter separately within each window.
      # Trim 0.5 s edges for filtered and downsampled derivatives.
      h21=np.full((len(a),12),np.nan)
@@ -245,6 +252,20 @@ def acc_day_features(f,s,day,mn22=None,vt22=None):
      extras21['r22__joint_jerk_lp10']=float(np.log1p(np.mean(h[ix,4])))
      extras21['r22__joint_jerk_25hz']=float(np.log1p(np.mean(h[ix,7])))
      extras21['r22__joint_mad']=float(np.log1p(np.mean(h[ix,0])))
+     # Scale-free distribution controls plus conditional ENMO/IG approximation; no wear-time imputation.
+     amp=z[ix,0];norm_med=float(np.median(z[good,2]));scales=np.array([1.,9.80665,1000.])
+     sid=int(np.argmin(abs(np.log(norm_med/scales))))
+     for pctl in (10,50,75,90,95,99):extras21['r26_q'+str(pctl)]=float(np.log1p(np.percentile(amp,pctl)))
+     extras21['r26_cv']=float(np.std(amp)/max(np.mean(amp),1e-10))
+     extras21['r26_scale_candidate']=float(scales[sid]);extras21['r26_norm_ratio']=norm_med/scales[sid]
+     # Candidate-scale IG is explicitly a sensitivity, not calibrated GGIR output.
+     if .8<=norm_med/scales[sid]<=1.2:
+      e=np.concatenate(v26)[ix,sid];e=e[np.isfinite(e)]
+      if len(e):
+       edges=np.arange(0,16025,25.);cnt,_=np.histogram(e,bins=edges);mid=(edges[1:]+edges[:-1])/2;valid=cnt>0
+       if valid.sum()>=5:
+        extras21['r26_ig']=float(np.polyfit(np.log(mid[valid]),np.log(cnt[valid]*5/60),1)[0]);extras21['r26_ig_bins']=int(valid.sum())
+       extras21['r26_enmo']=float(np.log1p(e.mean()));extras21['r26_enmo_q90']=float(np.log1p(np.quantile(e,.90)))
    return {**extras21,'acc__coverage':float(good.mean()),'acc__log_rms_mean':float(np.log1p(mv.mean())),'acc__log_rms_p90':float(np.log1p(np.quantile(mv,.9))),'acc__log_rms_median':float(np.log1p(np.median(mv))),'acc__rms_cv':float(mv.std()/max(mv.mean(),1e-9)),'acc__log_jerk_mean':float(np.log1p(jk.mean())),'acc__daytime_rms':float(np.log1p(np.nanmean(z[4320:16560,0]))),'acc__night_rms':float(np.log1p(np.nanmean(z[:4320,0])))}
  except Exception as e:r15audit['ACC '+type(e).__name__]+=1;return {}
 def hrv_features(hh):
@@ -433,6 +454,158 @@ dupe=int(dd.duplicated(['person','day'],keep=False).sum())
 dd=dd[~dd.duplicated(['person','day'],keep=False)].copy()
 print('R12 SAMPLE:',json.dumps({'days':len(dd),'people':int(dd.person.nunique()),'sessions':int(dd.session.nunique()),'duplicate_days_removed':dupe,'diet_complete':int(dd.carbs.notna().sum())}))
 if dd.empty:sys.exit(0)
+
+# R26: follow-up sensitivity, frozen comparisons before execution, not preregistered.
+if '--legacy' not in sys.argv:
+ from sklearn.linear_model import LogisticRegression
+ from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier
+ from sklearn.neural_network import MLPClassifier
+ from sklearn.metrics import roc_auc_score, average_precision_score, roc_curve
+ from sklearn.impute import SimpleImputer
+ from sklearn.preprocessing import StandardScaler
+ from sklearn.pipeline import make_pipeline
+ from sklearn.model_selection import GroupKFold
+ from scipy.special import logit
+ import warnings
+ from sklearn.exceptions import ConvergenceWarning
+ warnings.filterwarnings('ignore',category=ConvergenceWarning)
+ def weights20(g):
+  return 1/pd.Series(g).groupby(g).transform('size').to_numpy()
+ def loss20(y,p,g):
+  return float(np.average((y-p)**2,weights=weights20(g)))
+ def fit20(cols,C,X,y,g):
+  m=make_pipeline(SimpleImputer(strategy='median',add_indicator=True,keep_empty_features=True),StandardScaler(),LogisticRegression(C=C,max_iter=1000))
+  m.fit(X[cols],y,logisticregression__sample_weight=weights20(g)/weights20(g).mean())
+  return m
+ def calibrate20(p,y,g):
+  # Shrunk sigmoid recalibration, fit only from inner out-of-fold scores.
+  x=logit(np.clip(p,1e-5,1-1e-5)).reshape(-1,1)
+  m=LogisticRegression(C=1.,max_iter=1000)
+  m.fit(x,y,sample_weight=weights20(g)/weights20(g).mean())
+  return m
+ def apply20(m,p):
+  return m.predict_proba(logit(np.clip(p,1e-5,1-1e-5)).reshape(-1,1))[:,1]
+ def choose20(y,p,g):
+  # High sensitivity rule fixed before outer testing; specificity maximized subject to sensitivity >= 0.80.
+  fpr,tpr,thr=roc_curve(y,p,sample_weight=weights20(g),drop_intermediate=False)
+  ok=np.flatnonzero((tpr>=.80)&np.isfinite(thr))
+  if not len(ok):return 0.
+  return float(thr[ok[np.argmin(fpr[ok])]])
+ def crossfit20(z,y,g,cols,seed):
+  raw=np.full(len(z),np.nan);cal=raw.copy();dec=raw.copy();dec50=raw.copy();thr=raw.copy()
+  outer=GroupKFold(n_splits=5,shuffle=True,random_state=seed)
+  for tr,te in outer.split(z,y,g):
+   if len(np.unique(y[tr]))<2:
+    raw[te]=cal[te]=y[tr].mean();dec[te]=float(y[tr].mean()>=.5);dec50[te]=dec[te];thr[te]=.5;continue
+   candidates=[]
+   for C in (.01,.1,1.,10.):
+    ip=np.full(len(tr),np.nan)
+    for a,b in GroupKFold(n_splits=4,shuffle=True,random_state=seed).split(z.iloc[tr],y[tr],g[tr]):
+     if len(np.unique(y[tr[a]]))<2:ip[b]=y[tr[a]].mean();continue
+     m=fit20(cols,C,z.iloc[tr[a]],y[tr[a]],g[tr[a]])
+     ip[b]=m.predict_proba(z.iloc[tr[b]][cols])[:,1]
+    candidates.append((loss20(y[tr],ip,g[tr]),C,ip))
+   _,C,ip=min(candidates,key=lambda x:x[0])
+   m=fit20(cols,C,z.iloc[tr],y[tr],g[tr]);rp=m.predict_proba(z.iloc[te][cols])[:,1]
+   cm=calibrate20(ip,y[tr],g[tr]);cp=apply20(cm,rp);ic=apply20(cm,ip)
+   t=choose20(y[tr],ic,g[tr])
+   raw[te]=rp;cal[te]=cp;dec[te]=(cp>=t);dec50[te]=(rp>=.5);thr[te]=t
+  return dict(raw=raw,cal=cal,dec=dec,dec50=dec50,threshold=thr)
+ def within20(y,p,g):
+  vals=[];people=[]
+  for person in np.unique(g):
+   ix=np.flatnonzero(g==person);a=p[ix][y[ix]==1];b=p[ix][y[ix]==0]
+   if len(a) and len(b):
+    vals.append(float(np.mean((a[:,None]>b[None,:])+.5*(a[:,None]==b[None,:]))));people.append(person)
+  return pd.Series(vals,index=people,dtype=float)
+ def metrics20(y,p,g,d):
+  w=weights20(g);pos=y==1;neg=~pos
+  se=float(np.average(d[pos],weights=w[pos]));sp=float(np.average(1-d[neg],weights=w[neg]))
+  ppv=float(np.average(y[d==1],weights=w[d==1])) if (d==1).any() else np.nan
+  npv=float(np.average(1-y[d==0],weights=w[d==0])) if (d==0).any() else np.nan
+  return dict(auc=float(roc_auc_score(y,p,sample_weight=w)),ap=float(average_precision_score(y,p,sample_weight=w)),brier=loss20(y,p,g),sensitivity=se,specificity=sp,ppv=ppv,npv=npv,balanced_accuracy=(se+sp)/2,within_auc=float(within20(y,p,g).mean()))
+
+ def draw_weights19(groups,B=3000):
+  ug,inv=np.unique(groups,return_inverse=True);counts=np.bincount(inv);weights=1/counts[inv]
+  b=rng19.multinomial(len(ug),np.full(len(ug),1/len(ug)),size=B)
+  return weights,b[:,inv]*weights[None,:],len(ug)
+ def auc_boot19(y,p,w,W):
+  i=np.flatnonzero(y==1);j=np.flatnonzero(y==0)
+  if not len(i) or not len(j):return np.nan,np.full(len(W),np.nan)
+  K=(p[i,None]>p[j][None,:]).astype(float)+.5*(p[i,None]==p[j][None,:])
+  a=W[:,i];b=W[:,j];den=a.sum(axis=1)*b.sum(axis=1)
+  est=np.einsum('ij,ij->i',a@K,b)/np.where(den>0,den,np.nan)
+  point=float(w[i]@K@w[j]/(w[i].sum()*w[j].sum()))
+  return point,est
+ def avg_boot19(x,w,W):
+  return float(np.average(x,weights=w)),(W@x)/W.sum(axis=1)
+
+ rng19=np.random.default_rng(2026120926)
+ dd['logsteps']=np.log1p(dd.steps)
+ base=['logsteps','r22__joint_rms','r22__joint_mad']
+ dist=base+['r26_q'+str(p) for p in (10,50,75,90,95,99)]+['r26_cv']
+ ig=['r26_enmo','r26_enmo_q90','r26_ig']
+ jerks=['r22__joint_jerk','r22__joint_jerk_lp10','r22__joint_jerk_25hz']
+ req=['r22__joint_dose']+dist+jerks
+ q=dd.dropna(subset=req).reset_index(drop=True)
+ if q.person.nunique()<20:raise RuntimeError('insufficient main matched sample')
+ print('R26 AUDIT:',dict(people=q.person.nunique(),days=len(q),scale_candidates=q.r26_scale_candidate.value_counts().to_dict(),ig_valid=int(q.r26_ig.notna().sum())))
+ grids={'logistic':[.01,.1,1.,10.],'RF':[(3,5),(6,3),(None,5)],'HGB':[(3,.1),(7,1.),(15,5.)],'MLP':[((8,),.1),((16,8),1.),((16,8),.1)]}
+ def model26(alg,param,seed):
+  if alg=='logistic':m=LogisticRegression(C=param,max_iter=1000)
+  elif alg=='RF':m=RandomForestClassifier(n_estimators=200,max_depth=param[0],min_samples_leaf=param[1],random_state=seed,n_jobs=2)
+  elif alg=='HGB':m=HistGradientBoostingClassifier(max_leaf_nodes=param[0],l2_regularization=param[1],max_iter=100,min_samples_leaf=10,early_stopping=False,random_state=seed)
+  else:m=MLPClassifier(hidden_layer_sizes=param[0],alpha=param[1],solver='lbfgs',max_iter=500,random_state=seed)
+  return make_pipeline(SimpleImputer(strategy='median',keep_empty_features=True),StandardScaler(),m)
+ def fit26(alg,param,X,y,g,seed):
+  m=model26(alg,param,seed);name=m.steps[-1][0];w=weights20(g);m.fit(X,y,**{name+'__sample_weight':w/w.mean()});return m
+ def oof26(z,y,g,cols,alg,seed=20):
+  p=np.full(len(z),np.nan);raw=p.copy()
+  for tr,te in GroupKFold(n_splits=5,shuffle=True,random_state=seed).split(z,y,g):
+   if len(np.unique(y[tr]))<2:p[te]=raw[te]=y[tr].mean();continue
+   candidates=[]
+   for param in grids[alg]:
+    ip=np.full(len(tr),np.nan)
+    for a,b in GroupKFold(n_splits=4,shuffle=True,random_state=seed).split(z.iloc[tr],y[tr],g[tr]):
+     if len(np.unique(y[tr[a]]))<2:ip[b]=y[tr[a]].mean();continue
+     m=fit26(alg,param,z.iloc[tr[a]][cols],y[tr[a]],g[tr[a]],seed)
+     ip[b]=m.predict_proba(z.iloc[tr[b]][cols])[:,1]
+    candidates.append((loss20(y[tr],ip,g[tr]),param,ip))
+   _,param,ip=min(candidates,key=lambda x:x[0]);m=fit26(alg,param,z.iloc[tr][cols],y[tr],g[tr],seed)
+   raw[te]=m.predict_proba(z.iloc[te][cols])[:,1];p[te]=apply20(calibrate20(ip,y[tr],g[tr]),raw[te])
+  return p,raw
+ allres=[];allcmp=[]
+ samples=[('all',q,dist),('IG_complete',q.dropna(subset=ig).reset_index(drop=True),dist+ig)]
+ for sample,z,features in samples:
+  if z.person.nunique()<20:continue
+  y=(z.r22__joint_dose.to_numpy()>=20).astype(int);g=z.person.to_numpy()
+  if min(y.sum(),len(y)-y.sum())<20:continue
+  w,W,n=draw_weights19(g,B=5000)
+  sets={'base':base,'distribution':dist,'strong':features}
+  if sample=='all':sets.pop('strong')
+  sets0=sets.copy()
+  for b,cols in sets0.items():
+   # Compare the identical preprocessing and model class, not different algorithms.
+   sets[b+'_jerk']=cols+[jerks[0]]
+  for alg in grids:
+   stats={}
+   for name,cols in sets.items():
+    p,raw=oof26(z,y,g,cols,alg)
+    a,ab=auc_boot19(y,p,w,W);b,bb=avg_boot19((p-y)**2,w,W)
+    stats[name]=(a,ab,b,bb)
+    allres.append(dict(sample=sample,algorithm=alg,model=name,people=n,days=len(y),positive=int(y.sum()),auc=a,raw_auc=roc_auc_score(y,raw,sample_weight=w),brier=b,ap=average_precision_score(y,p,sample_weight=w)))
+   for b in sets0:
+    a=stats[b+'_jerk'];r=stats[b]
+    for metric,delta,draw in [('AUC',a[0]-r[0],a[1]-r[1]),('Brier',r[2]-a[2],r[3]-a[3])]:
+     v=draw[np.isfinite(draw)];lo,hi=np.quantile(v,[.025,.975]);p=min(1.,2*min((1+sum(v<=0))/(1+len(v)),(1+sum(v>=0))/(1+len(v))))
+     allcmp.append(dict(sample=sample,algorithm=alg,reference=b,metric=metric,estimate=delta,lo=lo,hi=hi,p_boot=p))
+  print('R26 SAMPLE COMPLETE:',sample,flush=True)
+ for name,rows in [('benchmark',allres),('contrasts',allcmp)]:
+  t=pd.DataFrame(rows)
+  if 'p_boot' in t:t['holm_all']=multipletests(t.p_boot,method='holm')[1]
+  t.to_csv(out/('r26_'+name+'.csv'),index=False);print('R26 '+name.upper()+':');print(t.to_string(index=False))
+ sys.exit(0)
+
 print('R12 DESCRIPTIVES:',dd[['steps','dose','dose2','hr_minutes','cgm_bins','cv','mean','carbs']].describe().to_string())
 rng=np.random.default_rng(2026120713)
 def ci_mean(a):
