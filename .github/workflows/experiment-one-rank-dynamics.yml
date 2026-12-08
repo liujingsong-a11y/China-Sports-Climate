@@ -1,0 +1,142 @@
+name: Experiment one rank dynamics and follow-up audit
+on:
+  push:
+    branches: [exercise-data-access-audit]
+    paths: ['.github/workflows/experiment-one-rank-dynamics.yml']
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install analysis dependencies
+        run: python -m pip install pandas numpy scipy statsmodels scikit-learn
+      - name: Download verify and analyze
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import urllib.request, hashlib, tempfile, pathlib, zipfile, io, json
+          import pandas as pd, numpy as np, statsmodels.formula.api as smf
+          from urllib.parse import quote
+          def get(url):
+              return urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'Research-reproducibility-audit/1.0'}),timeout=90)
+          with get('https://zenodo.org/api/records/18969189') as res:
+              rec=json.load(res)
+          assert rec['metadata']['access_right']=='open'
+          f=next(x for x in rec['files'] if x['key']=='NCDs 2018.zip')
+          with tempfile.TemporaryDirectory() as tmp:
+              dest=pathlib.Path(tmp)/'source.zip'
+              h=hashlib.md5(); n=0
+              with get('https://zenodo.org/records/18969189/files/'+quote(f['key'])+'?download=1') as res,dest.open('wb') as w:
+                  while chunk:=res.read(1048576):
+                      n+=len(chunk)
+                      if n>1000000000:raise ValueError('size limit')
+                      h.update(chunk);w.write(chunk)
+              assert n==f['size'] and 'md5:'+h.hexdigest()==f['checksum']
+              print('Verified download bytes',n)
+              z=zipfile.ZipFile(dest)
+              def load(n):
+                  paths=[x for x in z.namelist() if '/raw/' in x and x.endswith('/'+n)]
+                  assert len(paths)==1,(n,paths)
+                  return pd.read_stata(io.BytesIO(z.read(paths[0])),convert_categoricals=False)
+              r=load('respondent_most_recent_info.dta')
+              t=load('master_fitbit_tracking_data_for_merge.dta')
+              d0=load('fitbit_data_website.dta')
+              print('Raw dimensions',r.shape,t.shape,d0.shape)
+              print('Respondent columns',list(r.columns))
+              print('Tracking columns',list(t.columns))
+              print('Fitbit columns',list(d0.columns))
+              required=['unique_id','real_launch','contract_treatment','withdrew_preCL','latest_survey','latest_status_code','group','contract_begin','contract_end','phase_in_begin','phase_in_end','withdrew_date']
+              assert all(c in r for c in required),[c for c in required if c not in r]
+              r=r[(r.real_launch==1)&r.contract_treatment.notna()&(r.withdrew_preCL==0)].copy()
+              r=r[~((r.latest_survey=='TP')&~r.latest_status_code.astype(str).str.contains('4'))]
+              print('Group counts',r.groupby(['contract_treatment','group'],dropna=False).size().to_string())
+              assert not r.unique_id.duplicated().any()
+              if 'date_out' in t:t=t.sort_values('date_out',na_position='first')
+              t=t.drop_duplicates(['unique_id','date'],keep='last')
+              assert not d0.duplicated(['fitbit_id','date']).any()
+              cols=['unique_id','date','fitbit_id']+[x for x in ['fitbit_lost','fitbit_broken'] if x in t]
+              d=t[cols].merge(d0,on=['fitbit_id','date'],how='left',validate='many_to_one').merge(r[['unique_id','contract_treatment','group','contract_begin','contract_end','phase_in_begin','phase_in_end','withdrew_date']],on='unique_id',validate='many_to_one')
+              d['day']=(d.date-d.contract_begin).dt.days
+              ok=d.steps.gt(0)&(d.withdrew_date.isna()|d.date.le(d.withdrew_date))
+              for c in ['fitbit_lost','fitbit_broken']:
+                  if c in d:ok&=d[c].fillna(0).ne(1)
+              d.loc[~ok,'steps']=np.nan
+              from statsmodels.stats.multitest import multipletests
+              # Restrict to author-reported baseline and choice survey completion.
+              bl=load('BL_combined.dta').set_index('unique_id')
+              ch=load('CH_combined.dta').set_index('unique_id')
+              assert bl.index.is_unique and ch.index.is_unique
+              r=r.set_index('unique_id')
+              r['baseline_complete']=bl.bl_post_prgm_exp.reindex(r.index).eq(1)
+              r['choice_complete']=ch.final_status_code.reindex(r.index).eq(4)
+              print('SAMPLE FLOW',len(r),int(r.baseline_complete.sum()),int((r.baseline_complete&r.choice_complete).sum()))
+              r=r[r.baseline_complete&r.choice_complete].copy()
+              print('AUTHOR RESTRICTIONS COUNTS',r.groupby('group').size().to_dict())
+              from scipy.stats import norm
+              from sklearn.linear_model import LogisticRegression
+              from sklearn.preprocessing import StandardScaler
+              import patsy
+              b=d[d.date.between(d.phase_in_begin,d.phase_in_end)].groupby('unique_id').steps.agg(['mean','std','count'])
+              r['base']=b['mean'].reindex(r.index);r['basem']=r.base.isna().astype(int);r['base']=r.base.fillna(r.base.median())
+              r['bcv']=(b['std']/b['mean']).where(b['count']>=5).reindex(r.index);r['bcvm']=r.bcv.isna().astype(int);r['bcv']=r.bcv.fillna(r.bcv.median());r['inc']=r.group.ne('Monitoring').astype(int)
+              a=d[d.day.between(0,27)&d.date.le(d.contract_end)].pivot(index='unique_id',columns='day',values='steps').reindex(index=r.index,columns=range(28)).to_numpy(float)
+              obs=np.isfinite(a);valid=obs[:,:-1]&obs[:,1:];n=obs.sum(1);pair=valid.sum(1)
+              def div(x,y):return np.divide(x,y,out=np.full(np.shape(x),np.nan,dtype=float),where=y>0)
+              from scipy.stats import rankdata
+              from sklearn.model_selection import StratifiedKFold
+              from sklearn.linear_model import Ridge
+              from statsmodels.stats.multitest import multipletests
+              # Report only aggregate metadata, no respondent IDs.
+              print('CONTRACT LENGTH DISTRIBUTION',((r.contract_end-r.contract_begin).dt.days+1).value_counts().head(10).to_dict())
+              print('POST CONTRACT RECORD COUNTS')
+              post=d[d.unique_id.isin(r.index)&d.date.gt(d.contract_end)&d.date.le(d.contract_end+pd.Timedelta(days=28))&d.steps.notna()]
+              print('Post-contract positive-step participants',post.unique_id.nunique(),'rows',len(post))
+              print('Randomization files',[k for k in z.namelist() if 'randomiz' in k.lower() and k.endswith('.dta')])
+              print('Follow-up raw files',[k for k in z.namelist() if '/raw/' in k and any(v in k.lower() for v in ['post_end','postend','pep','endline2','el2_','randomization']) and k.endswith('.dta')])
+              import os
+              q=rankdata(a,axis=1,nan_policy='omit')
+              mu=div(np.nansum(q,axis=1),n);q=q-mu[:,None]
+              vv=div(np.nansum(q*q,axis=1),n)
+              rank_excess=div(div(np.nansum(q[:,:-1]*q[:,1:],axis=1),pair),vv)+div(np.ones(len(n)),n-1)
+              low=obs&(a<5000);k=low.sum(1);ll=(low[:,:-1]&low[:,1:]).sum(1)
+              ys={'mean':div(np.nansum(a,axis=1),n),'low':div(k,n),'excess':div(ll,pair)-div(k*(k-1),n*(n-1)),'rank':rank_excess}
+              rows=[]
+              for subset in ['all','random_monitoring']:
+                  x=r.copy() if subset=='all' else r[r.group.isin(['Random','Monitoring'])].copy()
+                  ii=r.index.get_indexer(x.index);g=x.inc.to_numpy();N=len(x)
+                  spec='inc + base + basem + bcv + bcvm'
+                  F=patsy.dmatrix(spec,x,return_type='dataframe');D=np.asarray(F);j=F.design_info.column_names.index('inc')
+                  X=StandardScaler().fit_transform(D);inv=np.linalg.pinv(D.T@D);v=(D@inv)[:,j];h=np.einsum('ij,jk,ik->i',D,inv,D)
+                  folds=list(StratifiedKFold(5,shuffle=True,random_state=20261209).split(X,g))
+                  for frac in [.5,.7,.9]:
+                      betas=[];scores=[];keys=[]
+                      for yname,yy in ys.items():
+                          y=yy[ii];sel=(n[ii]>=np.ceil(28*frac))&(pair[ii]>=10)&np.isfinite(y)
+                          p=np.zeros(N);m=np.zeros(N)
+                          for tr,te in folds:
+                              p[te]=LogisticRegression(C=1,max_iter=2000).fit(X[tr],sel[tr]).predict_proba(X[te])[:,1]
+                              for arm in [0,1]:
+                                  tt=tr[sel[tr]&(g[tr]==arm)];ee=te[g[te]==arm]
+                                  m[ee]=Ridge(alpha=10).fit(X[tt],y[tt]).predict(X[ee])
+                          p=np.clip(p,.05,.99)
+                          if yname=='low':m=np.clip(m,0,1)
+                          aug=m+np.where(sel,(np.nan_to_num(y)-m)/p,0)
+                          coef=inv@D.T@aug;res=aug-D@coef;influ=v*res/(1-h)
+                          betas.append(coef[j]);scores.append(influ);keys.append((yname,int(sel.sum())))
+                      M=np.column_stack(scores);beta=np.asarray(betas);se=np.sqrt((M*M).sum(axis=0));rng=np.random.default_rng(20261209)
+                      boot=np.concatenate([rng.choice([-1.,1.],size=(100,N))@M for _ in range(50)])
+                      for i,(yname,observed) in enumerate(keys):
+                          lo,hi=np.quantile(boot[:,i],[.025,.975]);pv=(1+(np.abs(boot[:,i])>=abs(beta[i])).sum())/5001
+                          rows.append(dict(subset=subset,minfrac=frac,outcome=yname,N=N,observed=observed,beta=beta[i],se=se[i],lo=beta[i]-hi,hi=beta[i]-lo,p_boot=pv,B=5000,tost_01=max(norm.sf((beta[i]+.01)/se[i]),norm.cdf((beta[i]-.01)/se[i])) if yname=='excess' else np.nan))
+              o=pd.DataFrame(rows);o['holm']=multipletests(o.p_boot,method='holm')[1];print('RANK AND AIPW RESULTS (EXPLORATORY)\n'+o.round(5).to_string(index=False))
+              out=pathlib.Path('rank-results');out.mkdir(exist_ok=True);o.to_csv(out/'rank_aipw.csv',index=False)
+          PY
+      - name: Save aggregate outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: experiment-one-rank-dynamics
+          path: rank-results/
+          if-no-files-found: error
+          retention-days: 30
