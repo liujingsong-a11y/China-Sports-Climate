@@ -1,0 +1,34 @@
+name: R28 BUT to D1NAMO frozen-model external transfer
+on:
+  push:
+    branches: [but-cgm-recovery]
+    paths:
+      - 'external_validation/transfer_r28.py'
+      - '.github/workflows/transfer-r28.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  transfer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<3' 'pandas>=2.2,<3' scipy 'scikit-learn>=1.7,<2' h5py statsmodels awscli requests
+      - name: Download official source HR and manifest
+        run: aws s3 sync --no-sign-request s3://physionet-open/but-cgm/1.0.0/ data/ --exclude '*' --include '*_HR.csv' --include 'SHA256SUMS.txt' --only-show-errors
+      - name: Fit on source and evaluate frozen models on target
+        run: python external_validation/transfer_r28.py data results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r28-external-transfer-aggregates
+          path: results/
+          if-no-files-found: warn
