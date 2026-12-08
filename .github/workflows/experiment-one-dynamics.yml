@@ -1,0 +1,125 @@
+name: Experiment one daily activity dynamics
+on:
+  push:
+    branches: [exercise-data-access-audit]
+    paths: ['.github/workflows/experiment-one-dynamics.yml']
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install analysis dependencies
+        run: python -m pip install pandas numpy scipy statsmodels
+      - name: Download verify and analyze
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import urllib.request, hashlib, tempfile, pathlib, zipfile, io, json
+          import pandas as pd, numpy as np, statsmodels.formula.api as smf
+          from urllib.parse import quote
+          def get(url):
+              return urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'Research-reproducibility-audit/1.0'}),timeout=90)
+          with get('https://zenodo.org/api/records/18969189') as res:
+              rec=json.load(res)
+          assert rec['metadata']['access_right']=='open'
+          f=next(x for x in rec['files'] if x['key']=='NCDs 2018.zip')
+          with tempfile.TemporaryDirectory() as tmp:
+              dest=pathlib.Path(tmp)/'source.zip'
+              h=hashlib.md5(); n=0
+              with get('https://zenodo.org/records/18969189/files/'+quote(f['key'])+'?download=1') as res,dest.open('wb') as w:
+                  while chunk:=res.read(1048576):
+                      n+=len(chunk)
+                      if n>1000000000:raise ValueError('size limit')
+                      h.update(chunk);w.write(chunk)
+              assert n==f['size'] and 'md5:'+h.hexdigest()==f['checksum']
+              print('Verified download bytes',n)
+              z=zipfile.ZipFile(dest)
+              def load(n):
+                  paths=[x for x in z.namelist() if '/raw/' in x and x.endswith('/'+n)]
+                  assert len(paths)==1,(n,paths)
+                  return pd.read_stata(io.BytesIO(z.read(paths[0])),convert_categoricals=False)
+              r=load('respondent_most_recent_info.dta')
+              t=load('master_fitbit_tracking_data_for_merge.dta')
+              d0=load('fitbit_data_website.dta')
+              print('Raw dimensions',r.shape,t.shape,d0.shape)
+              print('Respondent columns',list(r.columns))
+              print('Tracking columns',list(t.columns))
+              print('Fitbit columns',list(d0.columns))
+              required=['unique_id','real_launch','contract_treatment','withdrew_preCL','latest_survey','latest_status_code','group','contract_begin','contract_end','phase_in_begin','phase_in_end','withdrew_date']
+              assert all(c in r for c in required),[c for c in required if c not in r]
+              r=r[(r.real_launch==1)&r.contract_treatment.notna()&(r.withdrew_preCL==0)].copy()
+              r=r[~((r.latest_survey=='TP')&~r.latest_status_code.astype(str).str.contains('4'))]
+              print('Group counts',r.groupby(['contract_treatment','group'],dropna=False).size().to_string())
+              assert not r.unique_id.duplicated().any()
+              if 'date_out' in t:t=t.sort_values('date_out',na_position='first')
+              t=t.drop_duplicates(['unique_id','date'],keep='last')
+              assert not d0.duplicated(['fitbit_id','date']).any()
+              cols=['unique_id','date','fitbit_id']+[x for x in ['fitbit_lost','fitbit_broken'] if x in t]
+              d=t[cols].merge(d0,on=['fitbit_id','date'],how='left',validate='many_to_one').merge(r[['unique_id','contract_treatment','group','contract_begin','contract_end','phase_in_begin','phase_in_end','withdrew_date']],on='unique_id',validate='many_to_one')
+              d['day']=(d.date-d.contract_begin).dt.days
+              ok=d.steps.gt(0)&(d.withdrew_date.isna()|d.date.le(d.withdrew_date))
+              for c in ['fitbit_lost','fitbit_broken']:
+                  if c in d:ok&=d[c].fillna(0).ne(1)
+              d.loc[~ok,'steps']=np.nan
+              from statsmodels.stats.multitest import multipletests
+              # Restrict to author-reported baseline and choice survey completion.
+              bl=load('BL_combined.dta').set_index('unique_id')
+              ch=load('CH_combined.dta').set_index('unique_id')
+              assert bl.index.is_unique and ch.index.is_unique
+              r=r.set_index('unique_id')
+              r['baseline_complete']=bl.bl_post_prgm_exp.reindex(r.index).eq(1)
+              r['choice_complete']=ch.final_status_code.reindex(r.index).eq(4)
+              print('SAMPLE FLOW',len(r),int(r.baseline_complete.sum()),int((r.baseline_complete&r.choice_complete).sum()))
+              r=r[r.baseline_complete&r.choice_complete].copy()
+              print('AUTHOR RESTRICTIONS COUNTS',r.groupby('group').size().to_dict())
+              # Further exact paper replication and randomization strata not yet established.
+              b=d[d.date.between(d.phase_in_begin,d.phase_in_end)].groupby('unique_id').steps.mean()
+              r['base']=b.reindex(r.index);r['basem']=r.base.isna().astype(int);r['base']=r.base.fillna(r.base.median())
+              r['inc']=r.group.ne('Monitoring').astype(int)
+              r['arm']=r.contract_treatment.astype(str)
+              a=d[d.day.between(0,27)&d.date.le(d.contract_end)].pivot(index='unique_id',columns='day',values='steps').reindex(index=r.index,columns=range(28)).to_numpy(float)
+              def div(n,d):return np.divide(n,d,out=np.full(len(n),np.nan,dtype=float),where=d>0)
+              rows=[];desc=[];bounds=[]
+              for cut in [3000,5000,7000]:
+                  prev=a[:,:-1];curr=a[:,1:];valid=np.isfinite(prev)&np.isfinite(curr)
+                  L=prev<cut;Lnext=curr<cut;obs=np.isfinite(a);low=obs&(a<cut)
+                  ll=valid&L&Lnext;hl=valid&~L&Lnext;lh=valid&L&~Lnext
+                  p=r.copy();p['validdays']=obs.sum(1);p['validpairs']=valid.sum(1);p['paircoverage']=valid.mean(1)
+                  p['low']=div(low.sum(1),obs.sum(1));p['LL']=div(ll.sum(1),valid.sum(1));p['HL']=div(hl.sum(1),valid.sum(1));p['LH']=div(lh.sum(1),valid.sum(1))
+                  p['recovery']=div(lh.sum(1),(valid&L).sum(1));p['recoveryden']=(valid&L).sum(1)
+                  p['mean']=div(np.nansum(a,axis=1),obs.sum(1))
+                  # Exact exchangeable-sequence expected LL share conditional on observed marginal counts.
+                  k=low.sum(1);n=obs.sum(1)
+                  p['excess_LL']=p.LL-div(k*(k-1),n*(n-1))
+                  p['LL_lower']=ll.mean(1)
+                  p['LL_upper']=(ll|(~valid&(~np.isfinite(prev)|L)&(~np.isfinite(curr)|Lnext))).mean(1)
+                  p['low_lower']=low.mean(1);p['low_upper']=(low|~obs).mean(1)
+                  p['eligible']=(p.validdays>=20)&(p.validpairs>=10)
+                  for k,g in p.groupby('arm'):
+                      x=g[g.eligible];desc.append(dict(cut=cut,arm=k,group=g.group.iloc[0],N=len(g),eligible=len(x),coverage=g.paircoverage.mean(),mean=x['mean'].mean(),low=x.low.mean(),LL=x.LL.mean(),HL=x.HL.mean(),LH=x.LH.mean(),recovery=x.recovery.mean(),excess_LL=x.excess_LL.mean()))
+                  for spec in ['inc','C(arm, Treatment(reference="2.0"))']:
+                      for y in ['paircoverage','mean','low','LL','HL','LH','recovery','excess_LL']:
+                          x=p if y=='paircoverage' else p[p.eligible]
+                          if y=='recovery':x=x[x.recoveryden.ge(3)]
+                          m=smf.ols(f'{y} ~ {spec} + base + basem',x).fit(cov_type='HC3')
+                          for k in m.params.index:
+                              if k=='inc' or k.startswith('C(arm'):
+                                  lo,hi=m.conf_int().loc[k];rows.append(dict(cut=cut,spec=spec,outcome=y,term=k,N=int(m.nobs),beta=m.params[k],lo=lo,hi=hi,p=m.pvalues[k]))
+                  a0=p[p.inc.eq(0)];a1=p[p.inc.eq(1)]
+                  bounds.append(dict(cut=cut,LL_lower=a1.LL_lower.mean()-a0.LL_upper.mean(),LL_upper=a1.LL_upper.mean()-a0.LL_lower.mean(),low_lower=a1.low_lower.mean()-a0.low_upper.mean(),low_upper=a1.low_upper.mean()-a0.low_lower.mean()))
+              o=pd.DataFrame(rows);o['p_holm']=o.groupby('spec').p.transform(lambda s:multipletests(s,method='holm')[1])
+              print('DYNAMICS DESCRIPTIVE\n'+pd.DataFrame(desc).round(5).to_string(index=False))
+              print('DYNAMICS EFFECTS\n'+o.round(6).to_string(index=False))
+              print('MISSING OUTCOME BOUNDS\n'+pd.DataFrame(bounds).round(5).to_string(index=False))
+              out=pathlib.Path('dynamics-results');out.mkdir(exist_ok=True)
+              o.to_csv(out/'effects.csv',index=False);pd.DataFrame(desc).to_csv(out/'descriptive.csv',index=False);pd.DataFrame(bounds).to_csv(out/'bounds.csv',index=False)
+          PY
+      - name: Save aggregate results only
+        uses: actions/upload-artifact@v4
+        with:
+          name: experiment-one-dynamics
+          path: dynamics-results/
+          if-no-files-found: error
+          retention-days: 30
