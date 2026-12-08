@@ -1,0 +1,141 @@
+name: Experiment one common psychological moderators
+on:
+  push:
+    branches: [exercise-data-access-audit]
+    paths: ['.github/workflows/experiment-one-common-psychology.yml']
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install analysis dependencies
+        run: python -m pip install pandas numpy scipy statsmodels
+      - name: Download verify and analyze
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import urllib.request, hashlib, tempfile, pathlib, zipfile, io, json
+          import pandas as pd, numpy as np, statsmodels.formula.api as smf
+          from urllib.parse import quote
+          def get(url):
+              return urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'Research-reproducibility-audit/1.0'}),timeout=90)
+          with get('https://zenodo.org/api/records/18969189') as res:
+              rec=json.load(res)
+          assert rec['metadata']['access_right']=='open'
+          f=next(x for x in rec['files'] if x['key']=='NCDs 2018.zip')
+          with tempfile.TemporaryDirectory() as tmp:
+              dest=pathlib.Path(tmp)/'source.zip'
+              h=hashlib.md5(); n=0
+              with get('https://zenodo.org/records/18969189/files/'+quote(f['key'])+'?download=1') as res,dest.open('wb') as w:
+                  while chunk:=res.read(1048576):
+                      n+=len(chunk)
+                      if n>1000000000:raise ValueError('size limit')
+                      h.update(chunk);w.write(chunk)
+              assert n==f['size'] and 'md5:'+h.hexdigest()==f['checksum']
+              print('Verified download bytes',n)
+              z=zipfile.ZipFile(dest)
+              def load(n):
+                  paths=[x for x in z.namelist() if '/raw/' in x and x.endswith('/'+n)]
+                  assert len(paths)==1,(n,paths)
+                  return pd.read_stata(io.BytesIO(z.read(paths[0])),convert_categoricals=False)
+              r=load('respondent_most_recent_info.dta')
+              t=load('master_fitbit_tracking_data_for_merge.dta')
+              d0=load('fitbit_data_website.dta')
+              print('Raw dimensions',r.shape,t.shape,d0.shape)
+              print('Respondent columns',list(r.columns))
+              print('Tracking columns',list(t.columns))
+              print('Fitbit columns',list(d0.columns))
+              required=['unique_id','real_launch','contract_treatment','withdrew_preCL','latest_survey','latest_status_code','group','contract_begin','contract_end','phase_in_begin','phase_in_end','withdrew_date']
+              assert all(c in r for c in required),[c for c in required if c not in r]
+              r=r[(r.real_launch==1)&r.contract_treatment.notna()&(r.withdrew_preCL==0)].copy()
+              r=r[~((r.latest_survey=='TP')&~r.latest_status_code.astype(str).str.contains('4'))]
+              print('Group counts',r.groupby(['contract_treatment','group'],dropna=False).size().to_string())
+              assert not r.unique_id.duplicated().any()
+              if 'date_out' in t:t=t.sort_values('date_out',na_position='first')
+              t=t.drop_duplicates(['unique_id','date'],keep='last')
+              assert not d0.duplicated(['fitbit_id','date']).any()
+              cols=['unique_id','date','fitbit_id']+[x for x in ['fitbit_lost','fitbit_broken'] if x in t]
+              d=t[cols].merge(d0,on=['fitbit_id','date'],how='left',validate='many_to_one').merge(r[['unique_id','contract_treatment','group','contract_begin','contract_end','phase_in_begin','phase_in_end','withdrew_date']],on='unique_id',validate='many_to_one')
+              d['day']=(d.date-d.contract_begin).dt.days
+              ok=d.steps.gt(0)&(d.withdrew_date.isna()|d.date.le(d.withdrew_date))
+              for c in ['fitbit_lost','fitbit_broken']:
+                  if c in d:ok&=d[c].fillna(0).ne(1)
+              d.loc[~ok,'steps']=np.nan
+              b=d[d.date.between(d.phase_in_begin,d.phase_in_end)].groupby('unique_id').steps.mean().rename('baseline')
+              a=d[d.day.between(0,27)&d.date.le(d.contract_end)].sort_values(['unique_id','day']).copy()
+              a['lag']=a.groupby('unique_id').steps.shift()
+              a['gap']=a.groupby('unique_id').day.diff()
+              a['sq']=(a.steps-a.lag).pow(2).where(a.gap.eq(1))
+              a['logsq']=(np.log1p(a.steps)-np.log1p(a.lag)).pow(2).where(a.gap.eq(1))
+              p=a.groupby('unique_id').agg(n=('steps','count'),mean=('steps','mean'),sd=('steps','std'),pairs=('sq','count'),rmssd=('sq',lambda s:np.sqrt(s.mean())),logrmssd=('logsq',lambda s:np.sqrt(s.mean()))).join(b).join(r.set_index('unique_id')[['group','contract_treatment']])
+              p['cv']=p.sd/p['mean']
+              p=p[(p.n>=20)&(p.pairs>=10)]
+              print('Eligible N',len(p))
+              from statsmodels.stats.multitest import multipletests
+              bl=load('BL_combined.dta').set_index('unique_id')
+              ch=load('CH_combined.dta').set_index('unique_id')
+              assert bl.index.is_unique and ch.index.is_unique
+              print('BL candidate sample flags',[k for k in bl if any(v in k.lower() for v in ['status','post_prgm','complete','survey_date','phase','real_launch'])])
+              print('CH candidate sample flags',[k for k in ch if any(v in k.lower() for v in ['status','complete','survey_date','phase','real_launch'])])
+              for frame in [bl,ch]:
+                  for k in frame:
+                      if 'final_status_code' in k or 'post_prgm_exp' in k:
+                          print('FLAG DISTRIBUTION',k,frame[k].value_counts(dropna=False).head(12).to_dict())
+              # Audit sample restrictions instead of assuming all raw assignments are randomized.
+              x=p.copy()
+              for k in ['final_status_code','CH_final_status_code']:
+                  if k in ch:
+                      x['ch_complete']=ch[k].reindex(x.index).eq(4)
+                      print('Choice survey completed in pilot',int(x.ch_complete.sum()))
+                      break
+              x['incentive']=x.group.ne('Monitoring').astype(int)
+              x['arm']=x.contract_treatment.astype(str)
+              x['baseline_m']=x.baseline.isna().astype(int)
+              x['baseline']=x.baseline.fillna(x.baseline.median())
+              X=pd.DataFrame({str(i):(6-bl[f'q10_{i}'] if i in [10,12] else bl[f'q10_{i}']) for i in range(9,14)}).where(lambda a:a.ge(1)&a.le(5)).reindex(x.index)
+              M=pd.DataFrame({'calm':6-bl.q6_20_peaceful,'energy':6-bl.q6_21_energy,'blue':bl.q6_22_blue,'social':bl.q6_23_past_month}).where(lambda a:a.ge(1)&a.le(5)).reindex(x.index)
+              def alpha(a):
+                  a=a.dropna();k=a.shape[1]
+                  return k/(k-1)*(1-a.var().sum()/a.sum(axis=1).var())
+              print('COMMON MEASUREMENT',{'procrastination_N':len(X.dropna()),'procrastination_alpha':alpha(X),'4item_health_N':len(M.dropna()),'4item_health_alpha':alpha(M),'3item_affect_alpha':alpha(M[['calm','energy','blue']])})
+              print('PROCRASTINATION_ITEM_TOTAL',{k:float(X[k].corr(X.drop(columns=k).sum(axis=1,min_count=4))) for k in X})
+              def score(a):
+                  return ((a-a.mean())/a.std()).mean(axis=1).where(a.notna().all(axis=1))
+              bb=d[d.date.between(d.phase_in_begin,d.phase_in_end)].groupby('unique_id').steps.agg(['count','mean','std'])
+              x['baseline_cv']=(bb['std']/bb['mean']).where(bb['count'].ge(5))
+              x['baseline_cv_m']=x.baseline_cv.isna().astype(int);x['baseline_cv_fill']=x.baseline_cv.fillna(x.baseline_cv.median())
+              for k,v in {'procrastination5':score(X),'procrastination4':score(X.drop(columns='11')),'health4':score(M),'affect3':score(M[['calm','energy','blue']])}.items():x[k]=v
+              # Low days and target attainment defined identically to experiment two.
+              a['low']=a.steps.lt(5000).where(a.steps.notna());a['hit']=a.steps.ge(10000).where(a.steps.notna())
+              x=x.join(a.groupby('unique_id')[['low','hit']].mean())
+              rows=[]
+              for subset in ['pilot','choice_complete']:
+                  if subset=='choice_complete' and 'ch_complete' not in x:continue
+                  xx=x if subset=='pilot' else x[x.ch_complete]
+                  for mod in ['procrastination5','procrastination4','health4','affect3']:
+                      v=xx.dropna(subset=[mod]).copy();v['m']=(v[mod]-v[mod].mean())/v[mod].std()
+                      if v.incentive.nunique()!=2:continue
+                      ref=v.loc[v.group.eq('Monitoring'),'arm'].mode().iloc[0]
+                      for y in ['mean','cv','rmssd','logrmssd','low','hit']:
+                          v[y]=v[y].astype(float)
+                          for spec in ['incentive','C(arm, Treatment(reference='+repr(ref)+'))']:
+                              model=smf.ols(f'{y} ~ {spec} * m + baseline + baseline_m + baseline_cv_fill + baseline_cv_m',v).fit(cov_type='HC3')
+                              for k in model.params.index:
+                                  if ':m' not in k:continue
+                                  lo,hi=model.conf_int().loc[k]
+                                  rows.append(dict(sample=subset,moderator=mod,outcome=y,spec=spec,term=k,N=int(model.nobs),beta=model.params[k],lo=lo,hi=hi,p=model.pvalues[k]))
+              o=pd.DataFrame(rows)
+              o['p_holm']=o.groupby('sample').p.transform(lambda s:multipletests(s,method='holm')[1])
+              print('COMMON MODERATOR RESULTS (EXPLORATORY)\n'+o.sort_values('p').head(40).round(5).to_string(index=False))
+              out=pathlib.Path('psychology-results');out.mkdir(exist_ok=True)
+              o.to_csv(out/'common_psychology_moderation.csv',index=False)
+          PY
+      - name: Save aggregate results only
+        uses: actions/upload-artifact@v4
+        with:
+          name: experiment-one-common-psychology
+          path: psychology-results/
+          if-no-files-found: error
+          retention-days: 30
