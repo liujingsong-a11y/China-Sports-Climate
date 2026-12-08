@@ -1,5 +1,5 @@
 """External Lendt 2024 indirect calorimetry replication; CC BY 4.0.
-Source DOI 10.5281/zenodo.13477128; third-party harmonized release 6108092.
+Source DOI 10.5281/zenodo.13477128; third-party harmonized v1.3.0, pinned to e5ccd57 (corrected unperformed/misaligned stages).
 Independent original 49/20 participant split; stage-level outcome, not VT1 transfer.
 No raw participant records exported. All comparisons designated before this run.
 """
@@ -19,7 +19,7 @@ from sklearn.exceptions import ConvergenceWarning
 import warnings
 warnings.filterwarnings('ignore',category=ConvergenceWarning)
 out=Path(sys.argv[1]);out.mkdir(parents=True,exist_ok=True)
-repo='josefheidler/har_ee_adults_2024-lendt';rev='6108092'
+repo='josefheidler/har_ee_adults_2024-lendt';rev='e5ccd57'
 api=HfApi();info=api.dataset_info(repo,revision=rev);sha=info.sha
 files=[x for x in api.list_repo_files(repo,repo_type='dataset',revision=sha) if x.startswith('harmonized/') and x.endswith('.parquet')]
 print('LENDT SOURCE:',dict(revision=sha,files=len(files)),flush=True)
@@ -56,8 +56,10 @@ for file in sorted(files):
   ts=v.timestamp.astype('int64').to_numpy()/1e9
   duration=ts[-1]-ts[0]
   if not 350<=duration<=365:bad+=1;continue
-  e=v.ee_kcal_min_kg.dropna().to_numpy()
-  if len(e)<1000 or np.ptp(e)>1e-7 or not .005<=e[0]<=.5:bad+=1;continue
+  # Check the final 180 s separately, matching the source calorimetry summary.
+  tail=(ts>=ts[0]+180)&(ts<ts[0]+360)
+  e=v.loc[tail,'ee_kcal_min_kg'].dropna().to_numpy()
+  if len(e)<.9*180*100 or np.ptp(e)>1e-7 or not .005<=e[0]<=.5:bad+=1;continue
   X=v[['acc_x','acc_y','acc_z']].to_numpy(float)
   fs=[];start=ts[0]+180;end=ts[0]+360
   for u in np.arange(start,end,5):
