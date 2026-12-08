@@ -1242,6 +1242,150 @@ if r22rows:
 if r22cmp:
  t=pd.DataFrame(r22cmp);t['holm_all']=multipletests(t.p_boot,method='holm')[1];t.to_csv(out/'r22_contrasts.csv',index=False);print('R22 CONTRASTS:');print(t.to_string(index=False))
 
+
+# R23: formal heterogeneity of discrimination and errors by activity-log context.
+# "Other activity" means a logged activity whose label is not walk/run/hike/jog.
+# No-log days are not verified inactivity; this is not a causal or sport-specific test.
+# The 20-min cutoff and contrasts were designated after R21 exploratory findings.
+q23=z20.dropna(subset=['nonwalk_minutes','activity_minutes','dose','logsteps','acc','logjerk','r21__mad_norm','r21__jerk_lp10','r21__jerk_25hz']).reset_index(drop=True).copy()
+q23['other23']=(q23.nonwalk_minutes>0).astype(int)
+q23['context23']=np.where(q23.other23==1,'other_logged',np.where(q23.activity_minutes>0,'locomotor_only_logged','no_activity_logged'))
+g23=q23.person.to_numpy();ug23,ig23=np.unique(g23,return_inverse=True)
+rng23=np.random.default_rng(2026120823)
+B23=5000
+mult23=rng23.multinomial(len(ug23),np.full(len(ug23),1/len(ug23)),size=B23)
+print('R23 SAMPLE:',json.dumps({'people':len(ug23),'days':len(q23),'contexts':{str(k):{'days':len(v),'people':int(v.person.nunique()),'mean_minutes':float(v.activity_minutes.mean())} for k,v in q23.groupby('context23')},'mixed_context_people':int((q23.groupby('person').other23.nunique()==2).sum())}))
+# Report the activity label inventory; omit sparse cells and never infer true absence.
+types23=[]
+for col in q23.columns:
+ if col.startswith('sport__minutes_'):
+  q=q23[pd.to_numeric(q23[col],errors='coerce').fillna(0)>0]
+  if q.person.nunique()>=5:types23.append(dict(label=col,people=int(q.person.nunique()),days=len(q),median_minutes=float(q[col].median())))
+print('R23 LOG TYPES:',json.dumps(types23))
+sets23={'steps':['logsteps'],'rms':['acc'],'mad':['r21__mad_norm'],'jerk':['logjerk'],'jerk_lp10':['r21__jerk_lp10'],'jerk_25hz':['r21__jerk_25hz']}
+rows23=[];het23=[];within23=[];matched23=[]
+def partweights23(mask):
+ ix=np.flatnonzero(mask);gr=g23[ix];w=weights20(gr)
+ W=mult23[:,ig23[ix]]*w[None,:]
+ return ix,w,W
+def stat23(y,pr,mask):
+ ix,w,W=partweights23(mask);yy=y[ix];p=pr['cal'][ix];d=pr['dec'][ix]
+ if len(np.unique(g23[ix]))<12 or min(yy.sum(),len(yy)-yy.sum())<10:return None
+ au,ab=auc_boot19(yy,p,w,W)
+ br,bb=avg_boot19((yy-p)**2,w,W)
+ ca,cb=avg_boot19(p-yy,w,W) # negative = mean underprediction of probability
+ pos=yy==1;neg=~pos
+ fn,fb=avg_boot19(1-d[pos],w[pos],W[:,pos])
+ fp,pb=avg_boot19(d[neg],w[neg],W[:,neg])
+ return dict(AUC=(au,ab),Brier=(-br,-bb),calibration_gap=(ca,cb),FNR=(-fn,-fb),FPR=(-fp,-pb))
+def diffrow23(point,draw):
+ finite=np.asarray(draw);finite=finite[np.isfinite(finite)]
+ if len(finite)<100:return None
+ l,h=np.quantile(finite,[.025,.975])
+ p=min(1.,2*min((1+(finite<=0).sum())/(len(finite)+1),(1+(finite>=0).sum())/(len(finite)+1)))
+ return dict(estimate=float(point),lo=float(l),hi=float(h),p_boot=float(p))
+for cut in (10,20,30):
+ y=(q23.dose.to_numpy(float)>=cut).astype(int)
+ if min(y.sum(),len(y)-y.sum())<20:continue
+ # Pooled training; subgroup labels are not predictors. Same outer folds for all models.
+ oo={k:crossfit20(q23,y,g23,cols,seed=20) for k,cols in sets23.items()}
+ mixed=q23.person.isin(q23.groupby('person').other23.nunique().loc[lambda a:a==2].index).to_numpy()
+ for lab,base in [('all',np.ones(len(y),bool)),('mixed_people',mixed),('old_CGM',q23.r22__old_cgm.to_numpy()==1),('HR95',q23.hr_minutes.to_numpy()>=.95*1440),('logged_days',q23.activity_minutes.to_numpy()>0)]:
+  masks=[base&(q23.other23.to_numpy()==k) for k in (0,1)]
+  sts=[]
+  for group,mask in enumerate(masks):
+   block={}
+   for k,pr in oo.items():
+    a=stat23(y,pr,mask)
+    if a is None:continue
+    block[k]=a
+    row=dict(cutoff=cut,sample=lab,other_logged=group,model=k,people=len(np.unique(g23[mask])),days=int(mask.sum()),positive=int(y[mask].sum()),**metrics20(y[mask],pr['cal'][mask],g23[mask],pr['dec'][mask]))
+    row['calibration_gap']=a['calibration_gap'][0]
+    rows23.append(row)
+   sts.append(block)
+  # Direct interaction on performance: (jerk - comparator) in other days minus same in reference days.
+  for k in ('jerk','jerk_lp10','jerk_25hz','rms','mad'):
+   for ref in (('steps','rms','mad') if k=='jerk' else ('steps',)):
+    if not all(k in a and ref in a for a in sts):continue
+    for metric in ('AUC','Brier','FNR','FPR'):
+     a,b=sts
+     p0=a[k][metric][0]-a[ref][metric][0];p1=b[k][metric][0]-b[ref][metric][0]
+     d0=a[k][metric][1]-a[ref][metric][1];d1=b[k][metric][1]-b[ref][metric][1]
+     res=diffrow23(p1-p0,d1-d0)
+     if res:het23.append(dict(cutoff=cut,sample=lab,model=k,comparator=ref,metric=metric,gain_reference_days=p0,gain_other_days=p1,**res))
+  # Direct evidence for systematic probability underestimation, not inferred from AUC.
+  for k in ('steps','jerk','rms','mad'):
+   if all(k in a for a in sts):
+    a,b=sts
+    p0,d0=a[k]['calibration_gap'];p1,d1=b[k]['calibration_gap']
+    res=diffrow23(p1-p0,d1-d0)
+    if res:het23.append(dict(cutoff=cut,sample=lab,model=k,comparator='same_model',metric='calibration_gap',gain_reference_days=p0,gain_other_days=p1,**res))
+ # Within-person comparison restricted to people with both positive and negative dates in BOTH contexts.
+ for k in ('steps','rms','mad','jerk','jerk_lp10','jerk_25hz'):
+  v=[]
+  for person,q in q23.groupby('person'):
+   ix=q.index.to_numpy();s=q23.other23.to_numpy()[ix];p=oo[k]['cal'][ix];yy=y[ix]
+   a=[]
+   for h in (0,1):
+    x=p[(s==h)&(yy==1)];z=p[(s==h)&(yy==0)]
+    if len(x) and len(z):a.append(float(np.mean((x[:,None]>z[None,:])+.5*(x[:,None]==z[None,:]))))
+   if len(a)==2:v.append(a)
+  if len(v)>=8:
+   a=np.asarray(v);ci=ci_mean(a[:,1]-a[:,0]);within23.append(dict(cutoff=cut,model=k,people=len(a),auc_reference=float(a[:,0].mean()),auc_other=float(a[:,1].mean()),difference=ci[0],lo=ci[1],hi=ci[2]))
+ # Same-session matched pairs with similar steps but different activity-log contexts.
+ # Compare scores against binary outcome for discordant labels only.
+ for tol in (.05,.10,.15):
+  vals=[]
+  for person,q in q23.groupby('person'):
+   vv=[]
+   for _,sess in q.groupby('session'):
+    ii=sess.index.to_numpy();a,b=np.triu_indices(len(ii),1);i,j=ii[a],ii[b]
+    st=q23.steps.to_numpy();s=q23.other23.to_numpy()
+    good=(s[i]!=s[j])&(y[i]!=y[j])&(abs(st[i]-st[j])<=1000)&(abs(st[i]-st[j])<=tol*(st[i]+st[j])/2)
+    i,j=i[good],j[good]
+    for k in ('steps','rms','mad','jerk','jerk_lp10','jerk_25hz'):
+     pp=oo[k]['cal'];ds=np.sign(pp[i]-pp[j]);dy=np.sign(y[i]-y[j]);ok=(ds==dy).astype(float)+.5*(ds==0)
+     vv.extend((k,float(x)) for x in ok)
+   if vv:
+    d=pd.DataFrame(vv,columns=['model','accuracy']);v=d.groupby('model').accuracy.agg(['mean','size'])
+    vals.extend(dict(person=person,model=k,score=r['mean'],pairs=r['size']) for k,r in v.iterrows())
+  if vals:
+   v=pd.DataFrame(vals)
+   for k,a in v.groupby('model'):
+    ci=ci_mean(a.score);matched23.append(dict(cutoff=cut,tolerance=tol,model=k,people=len(a),pairs=int(a.pairs.sum()),pair_accuracy=ci[0],lo=ci[1],hi=ci[2]))
+# Regression interactions: center continuous predictors within person before multiplying by context.
+# Interactions compare associations on the same standardized predictor scale.
+q23['other_main']=q23.other23
+for k in ('logsteps','acc','logjerk','r21__jerk_lp10','r21__jerk_25hz'):
+ v=q23[k]-q23.groupby('person')[k].transform('mean')
+ scale=float(np.sqrt(np.mean(v**2)))
+ q23[k+'_wp']=v/scale if scale>0 else np.nan
+ q23[k+'_int']=q23[k+'_wp']*q23.other23
+before23=len(r17)
+for k in ('logsteps','logjerk','r21__jerk_lp10','r21__jerk_25hz'):
+ cs=['other_main','logsteps_wp','acc_wp','logactivity','weekend']
+ if k+'_wp' not in cs:cs.append(k+'_wp')
+ if k!='logsteps':cs.append('logsteps_int')
+ # Main effects and both interactions when testing jerk conditional on step effect modification.
+ for tag,z,equal in [('primary',q23,False),('equal_person',q23,True),('same_CGM',q23[q23.r22__old_cgm==1],False),('logged_days',q23[q23.activity_minutes>0],False)]:
+  model17(z,'R23','logdose',k+'_int',cs,tag=tag,equal=equal,wild=(tag=='primary'))
+if len(r17)>before23:
+ t=pd.DataFrame(r17[before23:]);t['holm_all']=multipletests(t.p,method='holm')[1]
+ mask=(t.spec=='primary')&t.wild_p.notna();t.loc[mask,'holm_wild_primary']=multipletests(t.loc[mask,'wild_p'],method='holm')[1]
+ t.to_csv(out/'r23_regression_interactions.csv',index=False);print('R23 REGRESSION INTERACTIONS:');print(t.to_string(index=False))
+for name,rows in [('subgroups',rows23),('heterogeneity',het23),('within_person',within23),('matched_pairs',matched23)]:
+ if rows:
+  t=pd.DataFrame(rows)
+  if name=='heterogeneity':
+   t['holm_all']=multipletests(t.p_boot,method='holm')[1]
+   primary=(t.cutoff==20)&(t['sample']=='all')&(t.metric=='AUC')&(t.model=='jerk')&(t.comparator.isin(['steps','rms','mad']))
+   if primary.any():t.loc[primary,'holm_focal']=multipletests(t.loc[primary,'p_boot'],method='holm')[1]
+  t.to_csv(out/('r23_'+name+'.csv'),index=False)
+  print('R23 '+name.upper()+':')
+  if name=='heterogeneity':print(t[(t.cutoff==20)&(t['sample'].isin(['all','mixed_people','logged_days']))&(t.model.isin(['jerk','steps']))].to_string(index=False))
+  elif name=='subgroups':print(t[(t.cutoff==20)&(t['sample'].isin(['all','mixed_people','logged_days']))].to_string(index=False))
+  else:print(t.to_string(index=False))
+
 sys.exit(0)
 
 # R15 analysis: inventory, next-calendar-day outcomes, group-aware nested validation.
