@@ -1,0 +1,35 @@
+name: Independent PAMAP2 replication
+on:
+  push:
+    branches: [but-cgm-recovery]
+    paths:
+      - 'external_validation/**'
+      - '.github/workflows/pamap2-replication.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replicate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install analysis dependencies
+        run: pip install 'pandas>=2.2,<3' numpy scipy statsmodels scikit-learn
+      - name: Download original UCI archive
+        run: |
+          curl --fail --location --retry 3 'https://archive.ics.uci.edu/static/public/231/pamap2+physical+activity+monitoring.zip' -o pamap2.zip
+          sha256sum pamap2.zip
+          unzip -tq pamap2.zip
+      - name: Independent construct replication
+        run: python external_validation/pamap2.py pamap2.zip results
+      - name: Upload aggregate results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pamap2-replication
+          path: results/
+          if-no-files-found: warn
