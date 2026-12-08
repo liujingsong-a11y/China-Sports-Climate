@@ -800,7 +800,7 @@ if z18.person.nunique()>=20:
   predrows.append(dict(model=name,people=len(losses),days=len(z18),mae=float(losses[name].mean()),improvement_vs_steps=v[0],lo=v[1],hi=v[2]))
  pt=pd.DataFrame(predrows);pt.to_csv(out/'r18_estimation.csv',index=False);print('R18 ESTIMATION:');print(pt.to_string(index=False))
  # Binary same-day exposure thresholds, not clinical activity recommendations.
- classrows=[]
+ classrows=[]; oof19={}
  for cutoff in (10,20,30):
   yy=(y18>=cutoff).astype(int)
   if min(yy.sum(),len(yy)-yy.sum())<20:continue
@@ -818,6 +818,7 @@ if z18.person.nunique()>=20:
     if np.unique(yy[tr]).size<2:probs[name][te]=yy[tr].mean();continue
     m=make_pipeline(SimpleImputer(strategy='median',add_indicator=True,keep_empty_features=True),StandardScaler(),LogisticRegression(C=(.01,.1,1.,10.)[int(np.argmin(scores))],max_iter=1000))
     m.fit(z18.iloc[tr][cols],yy[tr]);probs[name][te]=m.predict_proba(z18.iloc[te][cols])[:,1]
+  oof19[cutoff]=(yy.copy(),{k:v.copy() for k,v in probs.items()})
   w=1/z18.groupby('person').person.transform('size').to_numpy()
   base=(probs['steps']-yy)**2
   for name,p in probs.items():
@@ -841,6 +842,117 @@ if len(r17)>before18:
  t=pd.DataFrame(r17[before18:]);t['holm_primary']=np.nan;idx=t.spec=='primary';t.loc[idx,'holm_primary']=multipletests(t.loc[idx,'p'],method='holm')[1];t['holm_all']=multipletests(t.p,method='holm')[1]
  t['holm_wild']=np.nan;iw=idx&t.wild_p.notna();t.loc[iw,'holm_wild']=multipletests(t.loc[iw,'wild_p'],method='holm')[1]
  t.to_csv(out/'r18_differential_models.csv',index=False);print('R18 DIFFERENTIAL MODELS:');print(t.to_string(index=False))
+
+
+# R19: paired out-of-fold performance uncertainty and exploratory noninferiority.
+# Margins chosen after R18, not confirmatory. Bootstrap conditions on fitted OOF predictions.
+print('R19 DESIGN: fixed OOF paired participant bootstrap; exploratory margins AUC 0.03/0.05, Brier 0.01')
+from scipy.stats import rankdata
+rng19=np.random.default_rng(2026120819)
+boot19=[];diag19=[];dc19=[];rank19=[]
+def draw_weights19(groups,B=3000):
+ ug,inv=np.unique(groups,return_inverse=True);counts=np.bincount(inv);weights=1/counts[inv]
+ b=rng19.multinomial(len(ug),np.full(len(ug),1/len(ug)),size=B)
+ return weights,b[:,inv]*weights[None,:],len(ug)
+def auc_boot19(y,p,w,W):
+ i=np.flatnonzero(y==1);j=np.flatnonzero(y==0)
+ if not len(i) or not len(j):return np.nan,np.full(len(W),np.nan)
+ K=(p[i,None]>p[j][None,:]).astype(float)+.5*(p[i,None]==p[j][None,:])
+ a=W[:,i];b=W[:,j];den=a.sum(axis=1)*b.sum(axis=1)
+ est=np.einsum('ij,ij->i',a@K,b)/np.where(den>0,den,np.nan)
+ point=float(w[i]@K@w[j]/(w[i].sum()*w[j].sum()))
+ return point,est
+def avg_boot19(x,w,W):
+ return float(np.average(x,weights=w)),(W@x)/W.sum(axis=1)
+def interval19(a):
+ a=np.asarray(a);a=a[np.isfinite(a)]
+ return np.quantile(a,[.025,.05,.95,.975]).tolist() if len(a)>100 else [np.nan]*4
+def subset19(label,mask,cut,yy,probs):
+ y=yy[mask];g=g18[mask];P={k:v[mask] for k,v in probs.items()}
+ if len(np.unique(g))<12 or min(y.sum(),len(y)-y.sum())<10:return
+ w,W,n=draw_weights19(g)
+ names=['steps','steps_motion','noncardiac_full','steps_activity','steps_selfreport']
+ aucs={};br={};allboot={}
+ for name in names:
+  pred=P[name];aa,ab=auc_boot19(y,pred,w,W);bb,bd=avg_boot19((y-pred)**2,w,W)
+  aucs[name]=(aa,ab);br[name]=(bb,bd)
+  row=dict(subset=label,cutoff=cut,model=name,people=n,days=len(y),positives=int(y.sum()),auc=aa,brier=bb,ap=float(average_precision_score(y,pred,sample_weight=w)))
+  ai=interval19(ab);bi=interval19(bd);row.update(auc_lo=ai[0],auc_hi=ai[3],brier_lo=bi[0],brier_hi=bi[3])
+  # A fixed 0.5 cutoff, descriptive only, no tuning on test labels.
+  predpos=pred>=.5;row['sensitivity_at_0_5']=float(np.average(predpos[y==1],weights=w[y==1]));row['specificity_at_0_5']=float(np.average(~predpos[y==0],weights=w[y==0]))
+  row['predicted_positive_fraction']=float(np.average(predpos,weights=w))
+  diag19.append(row)
+  # Decision curve: utility depends on assumed risk threshold; not clinical recommendations.
+  for risk in (.1,.2,.3,.4,.5):
+   d=pred>=risk;u=(y*d)-(1-y)*d*risk/(1-risk)
+   uall=y-(1-y)*risk/(1-risk)
+   base=P['steps']>=risk;ub=y*base-(1-y)*base*risk/(1-risk)
+   m,bs=avg_boot19(u,w,W);diff,ds=avg_boot19(u-ub,w,W);ci=interval19(ds)
+   dc19.append(dict(subset=label,cutoff=cut,model=name,risk=risk,net_benefit=m,treat_all=float(np.average(uall,weights=w)),treat_none=0.,improvement_vs_steps=diff,lo=ci[0],hi=ci[3]))
+ for a,b in [('steps_motion','steps'),('noncardiac_full','steps'),('steps_motion','noncardiac_full'),('steps_activity','steps'),('steps_selfreport','steps')]:
+  for metric,direction,values in [('AUC',1,aucs),('Brier',-1,br)]:
+   point=direction*(values[a][0]-values[b][0]);d=direction*(values[a][1]-values[b][1]);ci=interval19(d)
+   margin=.05 if metric=='AUC' else .01
+   boot19.append(dict(subset=label,cutoff=cut,model=a,reference=b,metric=metric,people=n,days=len(y),improvement=point,lo=ci[0],hi=ci[3],one_sided_lower=ci[1],margin=margin,superiority_nominal=bool(ci[0]>0),noninferiority_exploratory=bool(ci[1]>-margin),noninferiority_tight_auc=bool(ci[1]>-.03) if metric=='AUC' else False))
+ # Within-person rank concordance with reference; exclude ties in both metrics.
+ for name in names:
+  vv=[];npairs=0
+  for person in np.unique(g):
+   ix=np.flatnonzero(g==person);ii,jj=np.triu_indices(len(ix),1);a=np.sign(y[ix[ii]]-y[ix[jj]]);b=np.sign(P[name][ix[ii]]-P[name][ix[jj]])
+   good=a!=0
+   if good.any():
+    vv.append(float(np.mean((a[good]==b[good]).astype(float)+.5*(b[good]==0))));npairs+=int(good.sum())
+  v=ci_mean(vv)
+  rank19.append(dict(subset=label,cutoff=cut,model=name,people=len(vv),pairs=npairs,within_person_pair_auc=v[0],lo=v[1],hi=v[2]))
+if 'oof19' in globals():
+ dev=z18.get('subject__watch',pd.Series(np.nan,index=z18.index)).fillna('missing').astype(str).to_numpy()
+ # Do not publish device-level performance if group too small. Device is not randomized.
+ device_counts=pd.DataFrame({'device':dev,'person':g18}).groupby('device').person.nunique()
+ print('R19 DEVICE COUNTS:',json.dumps({str(k):int(v) for k,v in device_counts.items()}))
+ for cutoff,(yy,probs) in oof19.items():
+  subset19('all',np.ones(len(yy),dtype=bool),cutoff,yy,probs)
+  subset19('HR_coverage95',z18.hr_minutes.to_numpy()>=.95*1440,cutoff,yy,probs)
+  subset19('no_logged_nonwalking',z18.nonwalk_minutes.to_numpy()==0,cutoff,yy,probs)
+  for device,n in device_counts.items():
+   if n>=12:subset19('device_'+str(device),dev==device,cutoff,yy,probs)
+ if boot19:
+  b19=pd.DataFrame(boot19);b19.to_csv(out/'r19_paired_performance.csv',index=False)
+  # Direct percentile CIs above are marginal; do not claim familywise significance from them.
+  print('R19 PAIRED PRIMARY:');print(b19[(b19.subset=='all')&(((b19.model=='steps_motion')&(b19.reference.isin(['steps','noncardiac_full'])))|((b19.model=='noncardiac_full')&(b19.reference=='steps')))].to_string(index=False))
+  print('R19 SUBSET:');print(b19[(b19.subset!='all')&(b19.model=='steps_motion')&(b19.reference=='steps')].to_string(index=False))
+ if diag19:
+  d19=pd.DataFrame(diag19);d19.to_csv(out/'r19_diagnostic_performance.csv',index=False);print('R19 DIAGNOSTICS:');print(d19[d19.subset=='all'].to_string(index=False))
+ if dc19:pd.DataFrame(dc19).to_csv(out/'r19_decision_curve.csv',index=False)
+ if rank19:
+  t19=pd.DataFrame(rank19);t19.to_csv(out/'r19_within_person_auc.csv',index=False);print('R19 WITHIN PERSON:');print(t19[t19.subset=='all'].to_string(index=False))
+else:print('R19 NO OOF PREDICTIONS')
+# Repeat complete model fitting with alternate group folds, assessing split sensitivity.
+from sklearn.model_selection import GroupKFold
+repeat19=[]
+for seed in (13,57,91):
+ for cutoff in (10,20,30):
+  yy=(y18>=cutoff).astype(int)
+  if min(yy.sum(),len(yy)-yy.sum())<20:continue
+  selected=['steps','steps_motion','noncardiac_full']
+  probs={k:np.full(len(yy),np.nan) for k in selected}
+  for tr,te in GroupKFold(n_splits=5,shuffle=True,random_state=seed).split(z18,yy,g18):
+   for name in selected:
+    cols=blocks18[name];scores=[]
+    for C in (.01,.1,1.,10.):
+     pred=np.full(len(tr),np.nan)
+     for a,b in GroupKFold(n_splits=3,shuffle=True,random_state=seed).split(z18.iloc[tr],yy[tr],g18[tr]):
+      if len(np.unique(yy[tr[a]]))<2:pred[b]=yy[tr[a]].mean();continue
+      m=make_pipeline(SimpleImputer(strategy='median',add_indicator=True,keep_empty_features=True),StandardScaler(),LogisticRegression(C=C,max_iter=1000))
+      m.fit(z18.iloc[tr[a]][cols],yy[tr[a]]);pred[b]=m.predict_proba(z18.iloc[tr[b]][cols])[:,1]
+     scores.append(float(pd.DataFrame({'e':(pred-yy[tr])**2,'g':g18[tr]}).groupby('g').e.mean().mean()))
+    if len(np.unique(yy[tr]))<2:probs[name][te]=yy[tr].mean();continue
+    m=make_pipeline(SimpleImputer(strategy='median',add_indicator=True,keep_empty_features=True),StandardScaler(),LogisticRegression(C=(.01,.1,1.,10.)[int(np.argmin(scores))],max_iter=1000))
+    m.fit(z18.iloc[tr][cols],yy[tr]);probs[name][te]=m.predict_proba(z18.iloc[te][cols])[:,1]
+  w=1/z18.groupby('person').person.transform('size').to_numpy()
+  for name,pp in probs.items():
+   repeat19.append(dict(seed=seed,cutoff=cutoff,model=name,auc=float(roc_auc_score(yy,pp,sample_weight=w)),brier=float(np.average((yy-pp)**2,weights=w))))
+if repeat19:
+ t19=pd.DataFrame(repeat19);t19.to_csv(out/'r19_repeat_nested.csv',index=False);print('R19 REPEATED CV:');print(t19.to_string(index=False))
 
 sys.exit(0)
 
