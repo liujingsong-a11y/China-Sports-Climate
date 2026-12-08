@@ -1,0 +1,140 @@
+name: Experiment one sample and moderator audit
+on:
+  push:
+    branches: [exercise-data-access-audit]
+    paths: ['.github/workflows/experiment-one-moderator-audit.yml']
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install analysis dependencies
+        run: python -m pip install pandas numpy scipy statsmodels scikit-learn
+      - name: Download verify and analyze
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import urllib.request, hashlib, tempfile, pathlib, zipfile, io, json
+          import pandas as pd, numpy as np, statsmodels.formula.api as smf
+          from urllib.parse import quote
+          def get(url):
+              return urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'Research-reproducibility-audit/1.0'}),timeout=90)
+          with get('https://zenodo.org/api/records/18969189') as res:
+              rec=json.load(res)
+          assert rec['metadata']['access_right']=='open'
+          f=next(x for x in rec['files'] if x['key']=='NCDs 2018.zip')
+          with tempfile.TemporaryDirectory() as tmp:
+              dest=pathlib.Path(tmp)/'source.zip'
+              h=hashlib.md5(); n=0
+              with get('https://zenodo.org/records/18969189/files/'+quote(f['key'])+'?download=1') as res,dest.open('wb') as w:
+                  while chunk:=res.read(1048576):
+                      n+=len(chunk)
+                      if n>1000000000:raise ValueError('size limit')
+                      h.update(chunk);w.write(chunk)
+              assert n==f['size'] and 'md5:'+h.hexdigest()==f['checksum']
+              print('Verified download bytes',n)
+              z=zipfile.ZipFile(dest)
+              def load(n):
+                  paths=[x for x in z.namelist() if '/raw/' in x and x.endswith('/'+n)]
+                  assert len(paths)==1,(n,paths)
+                  return pd.read_stata(io.BytesIO(z.read(paths[0])),convert_categoricals=False)
+              r=load('respondent_most_recent_info.dta')
+              t=load('master_fitbit_tracking_data_for_merge.dta')
+              d0=load('fitbit_data_website.dta')
+              print('Raw dimensions',r.shape,t.shape,d0.shape)
+              print('Respondent columns',list(r.columns))
+              print('Tracking columns',list(t.columns))
+              print('Fitbit columns',list(d0.columns))
+              required=['unique_id','real_launch','contract_treatment','withdrew_preCL','latest_survey','latest_status_code','group','contract_begin','contract_end','phase_in_begin','phase_in_end','withdrew_date']
+              assert all(c in r for c in required),[c for c in required if c not in r]
+              r=r[(r.real_launch==1)&r.contract_treatment.notna()&(r.withdrew_preCL==0)].copy()
+              r=r[~((r.latest_survey=='TP')&~r.latest_status_code.astype(str).str.contains('4'))]
+              print('Group counts',r.groupby(['contract_treatment','group'],dropna=False).size().to_string())
+              assert not r.unique_id.duplicated().any()
+              if 'date_out' in t:t=t.sort_values('date_out',na_position='first')
+              t=t.drop_duplicates(['unique_id','date'],keep='last')
+              assert not d0.duplicated(['fitbit_id','date']).any()
+              cols=['unique_id','date','fitbit_id']+[x for x in ['fitbit_lost','fitbit_broken'] if x in t]
+              d=t[cols].merge(d0,on=['fitbit_id','date'],how='left',validate='many_to_one').merge(r[['unique_id','contract_treatment','group','contract_begin','contract_end','phase_in_begin','phase_in_end','withdrew_date']],on='unique_id',validate='many_to_one')
+              d['day']=(d.date-d.contract_begin).dt.days
+              ok=d.steps.gt(0)&(d.withdrew_date.isna()|d.date.le(d.withdrew_date))
+              for c in ['fitbit_lost','fitbit_broken']:
+                  if c in d:ok&=d[c].fillna(0).ne(1)
+              d.loc[~ok,'steps']=np.nan
+              b=d[d.date.between(d.phase_in_begin,d.phase_in_end)].groupby('unique_id').steps.mean().rename('baseline')
+              a=d[d.day.between(0,27)&d.date.le(d.contract_end)].sort_values(['unique_id','day']).copy()
+              a['lag']=a.groupby('unique_id').steps.shift()
+              a['gap']=a.groupby('unique_id').day.diff()
+              a['sq']=(a.steps-a.lag).pow(2).where(a.gap.eq(1))
+              a['logsq']=(np.log1p(a.steps)-np.log1p(a.lag)).pow(2).where(a.gap.eq(1))
+              p=a.groupby('unique_id').agg(n=('steps','count'),mean=('steps','mean'),sd=('steps','std'),pairs=('sq','count'),rmssd=('sq',lambda s:np.sqrt(s.mean())),logrmssd=('logsq',lambda s:np.sqrt(s.mean()))).join(b).join(r.set_index('unique_id')[['group','contract_treatment']])
+              p['cv']=p.sd/p['mean']
+              p=p[(p.n>=20)&(p.pairs>=10)]
+              print('Eligible N',len(p))
+              tab=p.groupby(['contract_treatment','group']).agg(N=('n','size'),valid_days=('n','mean'),mean_steps=('mean','mean'),rmssd=('rmssd','mean'),cv=('cv','mean'),logrmssd=('logrmssd','mean'),baseline=('baseline','mean')).round(3)
+              print('AGGREGATE RESULTS\n'+tab.to_string())
+              out=pathlib.Path('pilot-results');out.mkdir(exist_ok=True)
+              tab.to_csv(out/'group_summary.csv')
+              # Baseline-adjusted exploratory arm contrasts: report only aggregates, not individual data.
+              if 'Monitoring' in p.group.values:
+                  p['arm']=p.contract_treatment.astype(str)
+                  ref=p.loc[p.group.eq('Monitoring'),'arm'].mode().iloc[0]
+                  p['baseline_m']=p.baseline.isna().astype(int)
+                  p['baseline']=p.baseline.fillna(p.baseline.median())
+                  rows=[]
+                  for y in ['mean','rmssd','cv','logrmssd']:
+                      model=smf.ols(f'{y} ~ C(arm, Treatment(reference={ref!r})) + baseline + baseline_m',p).fit(cov_type='HC3')
+                      for term in model.params.index:
+                          if 'C(arm' not in term:continue
+                          lo,hi=model.conf_int().loc[term]
+                          rows.append({'outcome':y,'term':term,'estimate':model.params[term],'lower':lo,'upper':hi,'p':model.pvalues[term],'n':int(model.nobs)})
+                  contrasts=pd.DataFrame(rows)
+                  contrasts.to_csv(out/'exploratory_contrasts.csv',index=False)
+                  print('EXPLORATORY CONTRASTS\n'+contrasts.round(5).to_string(index=False))
+              # Audit original author code and baseline metadata; never emit respondent records.
+              import re
+              for name in z.namelist():
+                  if name.endswith('.do') and any(k in name for k in ['resp_level_v15','respXday_level_v19','tables_pres_paper_v50','controls_list_v2']):
+                      lines=z.read(name).decode('utf8','replace').splitlines()
+                      matches=[(i+1,s.strip()) for i,s in enumerate(lines) if re.search(r'(?i)(procrastin|patience|mental.health|main.sample|sample.main|exp_sample|sample_exp|experiment.sample|analysis.sample|sample_analysis|keep if|drop if)',s)]
+                      print('AUTHOR SAMPLE/MODERATOR CODE:',name)
+                      for i,s in matches[:130]:print(i,s[:250])
+              for name in ['BL_combined.dta','NCD15_resp_level_survey_data_cleaning_for_analysis.dta']:
+                  try:
+                      paths=[k for k in z.namelist() if '/raw/' in k and k.endswith('/'+name)]
+                      if len(paths)!=1:continue
+                      with pd.io.stata.StataReader(io.BytesIO(z.read(paths[0]))) as sr:
+                          labs=sr.variable_labels()
+                      print('BASELINE CANDIDATE METADATA:',name)
+                      for k,v in labs.items():
+                          if re.search(r'(?i)procrastin|patien|postpone|last minute|tomorrow|self.control|mental.health|peaceful|nervous|worn|energy|q10_9|q10_10|q10_11|q10_12|q10_13|sample|phase|round',k+' '+v):
+                              print(k,repr(v[:160]))
+                  except Exception as e:print('Metadata audit error',repr(e))
+              print('Original sample still requires exact author flag reconstruction. Following effects exploratory only.')
+              # Pre-intervention baseline variability moderation, with 5 valid days.
+              bb=d[d.date.between(d.phase_in_begin,d.phase_in_end)].groupby('unique_id').steps.agg(['count','mean','std'])
+              bb['baseline_cv']=bb['std']/bb['mean']; bb.loc[bb['count']<5,'baseline_cv']=np.nan
+              x=p.join(bb[['baseline_cv']]).dropna(subset=['baseline_cv']).copy()
+              x['moderator']=(x.baseline_cv-x.baseline_cv.mean())/x.baseline_cv.std()
+              x['arm']=x.contract_treatment.astype(str); x['baseline_m']=x.baseline.isna().astype(int);x['baseline']=x.baseline.fillna(x.baseline.median())
+              ref=x.loc[x.group.eq('Monitoring'),'arm'].mode().iloc[0]
+              rows=[]
+              for y in ['mean','rmssd','cv','logrmssd']:
+                  m=smf.ols(f'{y} ~ C(arm, Treatment(reference={ref!r})) * moderator + baseline + baseline_m',x).fit(cov_type='HC3')
+                  for k in m.params.index:
+                      if 'C(arm' in k and ':moderator' in k:
+                          lo,hi=m.conf_int().loc[k];rows.append(dict(metric=y,term=k,n=int(m.nobs),beta=m.params[k],lo=lo,hi=hi,p=m.pvalues[k]))
+              from statsmodels.stats.multitest import multipletests
+              o=pd.DataFrame(rows);o['p_holm']=multipletests(o.p,method='holm')[1]
+              print('BASELINE CV MODERATION (PILOT ONLY)\n'+o.round(5).to_string(index=False))
+              o.to_csv(out/'baseline_cv_moderation.csv',index=False)
+          PY
+      - name: Save aggregate results only
+        uses: actions/upload-artifact@v4
+        with:
+          name: experiment-one-moderator-audit
+          path: pilot-results/
+          if-no-files-found: error
+          retention-days: 30
