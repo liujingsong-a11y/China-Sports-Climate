@@ -1,0 +1,133 @@
+name: Dual task cognition data acquisition
+on:
+  push:
+    paths:
+      - '.github/workflows/dual-task-cognition-acquisition.yml'
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests pandas openpyxl pyreadstat scipy statsmodels
+      - name: Acquire OSF and audit selective Dryad access
+        run: |
+          python -u - <<'PY'
+          import requests, pathlib, json, hashlib, re, io, zipfile, concurrent.futures
+          from urllib.parse import quote
+          import pandas as pd
+          root=pathlib.Path('downloaded');root.mkdir()
+          out=pathlib.Path('audit');out.mkdir()
+          s=requests.Session();s.headers.update({'User-Agent':'Research data reproducibility audit'})
+          def getj(url):
+              r=s.get(url,timeout=25);r.raise_for_status();return r.json()
+          def download(url,path,cap=50*1024**2):
+              with s.get(url,stream=True,timeout=(15,30)) as r:
+                  r.raise_for_status()
+                  if int(r.headers.get('Content-Length',0))>cap: raise ValueError('file exceeds cap')
+                  n=0;h=hashlib.sha256()
+                  with path.open('wb') as f:
+                      for chunk in r.iter_content(65536):
+                          n+=len(chunk)
+                          if n>cap: raise ValueError('file exceeds cap')
+                          f.write(chunk);h.update(chunk)
+              return n,h.hexdigest()
+          manifest=[]
+          def walk_osf(url):
+              while url:
+                  j=getj(url)
+                  for x in j['data']:
+                      a=x['attributes'];name=a['name'];kind=a['kind']
+                      if kind=='folder':
+                          walk_osf(x['relationships']['files']['links']['related']['href'])
+                      else:
+                          print('OSF FILE',name,a.get('size'))
+                          if not name.lower().endswith(('.csv','.xlsx','.xls','.sav','.dta','.tsv','.txt','.do','.sps','.r','.zip','.rds','.pdf')):continue
+                          if (a.get('size') or 0)>50*1024**2:continue
+                          p=root/('osf_'+x['id']+'_'+pathlib.Path(name).name)
+                          try:
+                              n,h=download(x['links']['download'],p)
+                              manifest.append(dict(source='OSF',name=name,bytes=n,sha256=h))
+                              print('OSF ACQUIRED',name,n)
+                              ext=p.suffix.lower()
+                              if ext in ['.csv','.xlsx','.xls','.sav','.dta','.tsv']:
+                                  df={'.csv':lambda:pd.read_csv(p),'.tsv':lambda:pd.read_csv(p,sep='\t'),'.xlsx':lambda:pd.read_excel(p),'.xls':lambda:pd.read_excel(p),'.sav':lambda:pd.read_spss(p),'.dta':lambda:pd.read_stata(p)}[ext]()
+                                  print('DATA SHAPE',name,df.shape,'COLUMNS',list(df.columns))
+                              elif ext=='.zip':
+                                  with zipfile.ZipFile(p) as z:print('ZIP MEMBERS',z.namelist()[:80])
+                          except Exception as e: print('OSF file error',name,type(e).__name__,str(e)[:180])
+                  url=j.get('links',{}).get('next')
+          try:
+              walk_osf('https://api.osf.io/v2/nodes/4qz3k/files/osfstorage/?page[size]=100')
+          except Exception as e:print('OSF ERROR',repr(e))
+          # HTTP range-backed ZIP reader: never stream full EEG archives.
+          class RangeReader(io.RawIOBase):
+              def __init__(self,url):
+                  self.url=url;self.pos=0
+                  with requests.get(url,headers={'Range':'bytes=0-0','Accept-Encoding':'identity'},stream=True,timeout=20) as r:
+                      if r.status_code!=206: raise ValueError('range unsupported: '+str(r.status_code))
+                      self.size=int(r.headers['Content-Range'].split('/')[-1]);self.url=r.url
+                  self.total=0
+              def readable(self):return True
+              def seekable(self):return True
+              def tell(self):return self.pos
+              def seek(self,off,whence=0):
+                  self.pos=off if whence==0 else (self.pos+off if whence==1 else self.size+off)
+                  return self.pos
+              def read(self,n=-1):
+                  if n<0:n=self.size-self.pos
+                  n=min(n,self.size-self.pos)
+                  if n<=0:return b''
+                  if self.total+n>16*1024**2:raise ValueError('range byte cap')
+                  with requests.get(self.url,headers={'Range':f'bytes={self.pos}-{self.pos+n-1}','Accept-Encoding':'identity'},stream=True,timeout=25) as r:
+                      if r.status_code!=206:raise ValueError('range read unsupported '+str(r.status_code))
+                      b=r.raw.read(n)
+                  self.pos+=len(b);self.total+=len(b);return b
+          base='https://datadryad.org'
+          def href(obj,key):return obj['_links'][key]['href']
+          def absolute(u):return u if u.startswith('http') else base+u
+          def dryad(tag,doi):
+              try:
+                  d=getj(base+'/api/v2/datasets/'+quote('doi:'+doi,safe=''))
+                  v=getj(absolute(href(d,'stash:version')))
+                  url=absolute(href(v,'stash:files'))
+                  files=[]
+                  while url:
+                      j=getj(url);files+=j['_embedded']['stash:files']
+                      nxt=j.get('_links',{}).get('next',{}).get('href');url=absolute(nxt) if nxt else None
+                  print('DRYAD INVENTORY',tag,len(files),[(f.get('path'),f.get('size')) for f in files])
+                  zp=[f for f in files if str(f.get('path','')).endswith('.zip')]
+                  def trial(f):
+                      name=f['path'];url=absolute(href(f,'stash:download'))
+                      try:
+                          rr=RangeReader(url)
+                          with zipfile.ZipFile(rr) as z:
+                              logs=[i for i in z.infolist() if 'Logfiles_Processed' in i.filename and i.filename.lower().endswith('.txt') and i.file_size<2*1024**2]
+                              if not logs:raise ValueError('no processed logs')
+                              p=root/tag/pathlib.Path(name).stem;p.mkdir(parents=True,exist_ok=True)
+                              for i in logs:
+                                  b=z.read(i);(p/pathlib.Path(i.filename).name).write_bytes(b)
+                              print('DRYAD ACQUIRED',tag,name,len(logs),rr.total)
+                              return dict(source=tag,name=name,logs=len(logs),bytes_transferred=rr.total)
+                      except Exception as e:print('DRYAD RANGE ERROR',tag,name,repr(e));return None
+                  # Pilot first subject; proceed only if selective download works.
+                  if zp:
+                      first=trial(zp[0])
+                      if first:
+                          manifest.append(first)
+                          with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+                              manifest.extend(x for x in ex.map(trial,zp[1:]) if x)
+              except Exception as e:print('DRYAD ERROR',tag,repr(e))
+          for tag,doi in [('mobi_1back_young','10.5061/dryad.mgqnk9947'),('mobi_2back','10.5061/dryad.n2z34tn3d'),('mobi_1back_older','10.5061/dryad.xsj3tx9nb')]:
+              dryad(tag,doi)
+          (out/'manifest.json').write_text(json.dumps(manifest,indent=2))
+          print('ACQUIRED MANIFEST ENTRIES',len(manifest))
+          # Avoid public redistribution of participant-level records. Only aggregate manifest published.
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dual-task-acquisition-audit
+          path: audit/
