@@ -1,0 +1,35 @@
+name: Independent PPG-DaLiA replication
+on:
+  push:
+    branches: [but-cgm-recovery]
+    paths:
+      - 'external_validation/ppg_dalia.py'
+      - '.github/workflows/ppg-dalia-replication.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replicate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: pip install 'pandas>=2.2,<3' 'numpy<2' scipy statsmodels scikit-learn
+      - name: Download original UCI archive
+        run: |
+          curl --fail --location --retry 3 'https://archive.ics.uci.edu/static/public/495/ppg+dalia.zip' -o ppg.zip
+          sha256sum ppg.zip
+          unzip -tq ppg.zip
+      - name: Analyze synchronized chest ACC and ECG-HR labels
+        run: python external_validation/ppg_dalia.py ppg.zip results
+      - name: Upload aggregate results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ppg-dalia-replication
+          path: results/
+          if-no-files-found: warn
