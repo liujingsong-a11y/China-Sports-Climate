@@ -176,7 +176,9 @@ def acc_day_features(f,s,day):
    subprocess.run(['aws','s3','cp','--no-sign-request','s3://physionet-open/but-cgm/1.0.0/'+key,str(p),'--only-show-errors'],check=True)
    with p.open('rb') as ff:
     if hashlib.file_digest(ff,'sha256').hexdigest()!=manifest[key]:raise ValueError('ACC checksum')
-   v=[]
+   v=[]; v21=[]
+   from scipy.signal import butter, sosfiltfilt, resample_poly
+   sos21={hz:butter(4,hz,fs=100,output='sos') for hz in (5,10,20)}
    with h5py.File(p,'r') as ff:
     fs=float(np.asarray(ff['sampling_freq']).ravel()[0])
     if fs!=100:raise ValueError('ACC rate')
@@ -194,11 +196,41 @@ def acc_day_features(f,s,day):
       nm=np.linalg.norm(w,axis=2).mean(axis=1)
       z[ok]=np.column_stack([rm,jk,nm]);z[z[:,2]<=0]=np.nan
      v.append(z)
+     # Common valid 5 s windows; zero-phase filter separately within each window.
+     # Trim 0.5 s edges for filtered and downsampled derivatives.
+     h21=np.full((len(a),12),np.nan)
+     if len(w):
+      norm=np.linalg.norm(w,axis=2)
+      # Official acceleration units checked separately; ENMO here expressed in raw units
+      # using 1 g conversion only when units are verified. Use norm MAD without assumption.
+      h21[ok,0]=np.mean(np.abs(norm-norm.mean(axis=1,keepdims=True)),axis=1)
+      h21[ok,1]=np.sqrt(np.mean(np.diff(norm,axis=1)**2,axis=1))*100
+      h21[ok,2]=np.sqrt(np.mean(np.sum(np.diff(w[:,50:-50],axis=1)**2,axis=2),axis=1))*100
+      for k,hz in enumerate((5,10,20)):
+       wf=sosfiltfilt(sos21[hz],w,axis=1)
+       h21[ok,3+k]=np.sqrt(np.mean(np.sum(np.diff(wf[:,50:-50],axis=1)**2,axis=2),axis=1))*100
+      for k,rate in enumerate((50,25,10)):
+       wr=resample_poly(w,1,100//rate,axis=1)
+       trim=int(rate*.5)
+       h21[ok,6+k]=np.sqrt(np.mean(np.sum(np.diff(wr[:,trim:-trim],axis=1)**2,axis=2),axis=1))*rate
+      h21[ok,9]=np.median(np.linalg.norm(np.diff(w,axis=1),axis=2),axis=1)*100
+      h21[ok,10]=np.mean(norm,axis=1)
+      h21[ok,11]=np.max(np.abs(w),axis=(1,2))
+      h21[~np.isfinite(z).all(axis=1)]=np.nan
+     v21.append(h21)
    z=np.concatenate(v);good=np.isfinite(z).all(axis=1)
    if good.mean()<.75:r15audit['ACC low coverage']+=1;return {'acc__coverage':float(good.mean())}
    w=z[good]; mv=w[:,0];jk=w[:,1]
    r15audit['ACC checksum verified']+=1
-   return {'acc__coverage':float(good.mean()),'acc__log_rms_mean':float(np.log1p(mv.mean())),'acc__log_rms_p90':float(np.log1p(np.quantile(mv,.9))),'acc__log_rms_median':float(np.log1p(np.median(mv))),'acc__rms_cv':float(mv.std()/max(mv.mean(),1e-9)),'acc__log_jerk_mean':float(np.log1p(jk.mean())),'acc__daytime_rms':float(np.log1p(np.nanmean(z[4320:16560,0]))),'acc__night_rms':float(np.log1p(np.nanmean(z[:4320,0])))}
+   h=np.concatenate(v21)
+   keys21=['mad_norm','jerk_norm','jerk_trim','jerk_lp5','jerk_lp10','jerk_lp20','jerk_50hz','jerk_25hz','jerk_10hz','jerk_median','norm_mean','max_abs']
+   extras21={'r21__'+k:float(np.log1p(np.nanmean(h[:,j]))) for j,k in enumerate(keys21)}
+   # Robust daily aggregate suppresses influence of rare extreme windows.
+   extras21['r21__jerk_winsor']=float(np.log1p(np.mean(np.minimum(jk,np.quantile(jk,.99)))))
+   extras21['r21__jerk_p90']=float(np.log1p(np.quantile(jk,.90)))
+   extras21['r21__jerk_daytime']=float(np.log1p(np.nanmean(z[4320:16560,1])))
+   extras21['r21__jerk_night']=float(np.log1p(np.nanmean(z[:4320,1])))
+   return {**extras21,'acc__coverage':float(good.mean()),'acc__log_rms_mean':float(np.log1p(mv.mean())),'acc__log_rms_p90':float(np.log1p(np.quantile(mv,.9))),'acc__log_rms_median':float(np.log1p(np.median(mv))),'acc__rms_cv':float(mv.std()/max(mv.mean(),1e-9)),'acc__log_jerk_mean':float(np.log1p(jk.mean())),'acc__daytime_rms':float(np.log1p(np.nanmean(z[4320:16560,0]))),'acc__night_rms':float(np.log1p(np.nanmean(z[:4320,0])))}
  except Exception as e:r15audit['ACC '+type(e).__name__]+=1;return {}
 def hrv_features(hh):
  # QRS timestamps at 1 kHz; empirically verify whether stored RR labels leading or trailing beat.
@@ -1081,6 +1113,77 @@ if rows20:
  if sub20:
   t=pd.DataFrame(sub20);t.to_csv(out/'r20_subgroups.csv',index=False);print('R20 SUBGROUPS:');print(t.to_string(index=False))
 else:print('R20 NO ELIGIBLE MODELS')
+
+
+# R21: independently specified robustness of previously discovered candidate; same cohort.
+# Literature distinguishes mechanical external load from CPET-calibrated cardiac exposure.
+# No assertion that derivative is unique or a physiological gold standard.
+r21=z20.copy()
+g21=r21.person.to_numpy()
+w21,W21,n21=draw_weights19(g21,B=5000)
+sets21={'steps':['logsteps'],'rms':['acc'],'p90':['logacc90'],'jerk':['logjerk'],'acc4':sets20['acc_only'],'full':sets20['noncardiac_full']}
+for name in ('mad_norm','jerk_norm','jerk_trim','jerk_lp5','jerk_lp10','jerk_lp20','jerk_50hz','jerk_25hz','jerk_10hz','jerk_median','norm_mean','jerk_winsor','jerk_p90','jerk_daytime','jerk_night'):
+ col='r21__'+name
+ if col in r21 and r21[col].notna().mean()>=.95:sets21[name]=[col]
+print('R21 FEATURE COVERAGE:',json.dumps({k:int(r21[v].notna().all(axis=1).sum()) for k,v in sets21.items()}))
+# Primary 20-minute cutoff, other thresholds and +/-5 bpm reference sensitivity.
+rows21=[];cmp21=[];sub21=[];repeat21=[];corr21=[];pre21=[]
+for k,cols in sets21.items():
+ if len(cols)==1:
+  q=r21[['person','logjerk',cols[0]]].copy() if cols[0]!='logjerk' else None
+  if q is not None:
+   v=[]
+   for _,a in q.groupby('person'):
+    if len(a)>=3 and a.logjerk.nunique()>1 and a[cols[0]].nunique()>1:v.append(a.logjerk.corr(a[cols[0]],method='spearman'))
+   if v:
+    ci=ci_mean(v);corr21.append(dict(model=k,people=len(v),rho=ci[0],lo=ci[1],hi=ci[2]))
+targets21=[('VT1',10,'dose'),('VT1',20,'dose'),('VT1',30,'dose'),('VT1_minus5',20,'dose_minus5'),('VT1_plus5',20,'dose_plus5'),('observed_VT1',20,'observed_vt1')]
+for label,cut,target in targets21:
+ y=(r21[target].to_numpy(float)>=cut).astype(int)
+ if min(y.sum(),len(y)-y.sum())<20:continue
+ oo={}
+ names=list(sets21) if label=='VT1' and cut==20 else [k for k in ('steps','rms','jerk','acc4','full','jerk_lp10','jerk_25hz','jerk_winsor','mad_norm','jerk_night') if k in sets21]
+ for k in names:
+  a=crossfit20(r21,y,g21,sets21[k],seed=20);oo[k]=a
+  rows21.append(dict(reference=label,cutoff=cut,model=k,people=n21,days=len(y),positive=int(y.sum()),**metrics20(y,a['cal'],g21,a['dec']),raw_auc=metrics20(y,a['raw'],g21,a['dec50'])['auc']))
+ # Primary candidate vs common comparators, include filtered/downsampled versions vs raw jerk.
+ comparisons=[('jerk',b) for b in ('steps','rms','acc4','full','mad_norm') if b in oo]
+ if label=='VT1' and cut==20:
+  comparisons += [(b,'jerk') for b in ('jerk_lp5','jerk_lp10','jerk_lp20','jerk_50hz','jerk_25hz','jerk_10hz','jerk_winsor','jerk_norm','jerk_trim') if b in oo]
+ for a,b in comparisons:
+  pa=oo[a]['cal'];pb=oo[b]['cal']
+  aa,ab=auc_boot19(y,pa,w21,W21);ba,bb=auc_boot19(y,pb,w21,W21)
+  point=aa-ba;bs=ab-bb;ci=interval19(bs);finite=bs[np.isfinite(bs)]
+  # Approximate two-sided bootstrap tail area, conditional on fitted predictions.
+  pv=min(1.,2*min((1+(finite<=0).sum())/(len(finite)+1),(1+(finite>=0).sum())/(len(finite)+1)))
+  bi,bd=avg_boot19((y-pb)**2-(y-pa)**2,w21,W21);bc=interval19(bd)
+  wi=(within20(y,pa,g21)-within20(y,pb,g21)).dropna();wb=r20rng.choice(wi.to_numpy(),size=(5000,len(wi)),replace=True).mean(axis=1);wc=interval19(wb)
+  cmp21.append(dict(reference=label,cutoff=cut,model=a,comparator=b,auc_difference=point,lo=ci[0],hi=ci[3],p_boot=pv,one_sided_lower=ci[1],noninferior_margin05=bool(ci[1]>-.05),brier_improvement=bi,brier_lo=bc[0],brier_hi=bc[3],within_difference=float(wi.mean()),within_lo=wc[0],within_hi=wc[3]))
+ if label=='VT1' and cut==20:
+  for seed in (13,57,91):
+   for k in ('steps','rms','jerk','acc4','full','jerk_lp10','jerk_25hz'):
+    if k not in sets21:continue
+    a=crossfit20(r21,y,g21,sets21[k],seed);repeat21.append(dict(seed=seed,model=k,**metrics20(y,a['cal'],g21,a['dec'])))
+  for nam,mask in [('HR95',r21.hr_minutes.to_numpy()>=.95*1440),('ACC95',r21.acc__coverage.to_numpy()>=.95),('no_logged_nonwalking',r21.nonwalk_minutes.to_numpy()==0),('logged_nonwalking',r21.nonwalk_minutes.to_numpy()>0),('Garmin',r21.get('subject__watch',pd.Series('',index=r21.index)).astype(str).to_numpy()=='Garmin')]:
+   if len(np.unique(g21[mask]))<12 or min(y[mask].sum(),mask.sum()-y[mask].sum())<10:continue
+   for k in ('steps','rms','jerk','acc4','full','jerk_lp10','jerk_25hz'):
+    if k in oo:
+     a=oo[k];sub21.append(dict(subset=nam,model=k,people=len(np.unique(g21[mask])),days=int(mask.sum()),**metrics20(y[mask],a['cal'][mask],g21[mask],a['dec'][mask])))
+# Within-person regression: independent association beyond magnitude, counts and logged duration.
+r21['jerk_raw']=r21.logjerk
+r21['jerk_lp10']=r21.get('r21__jerk_lp10',np.nan)
+r21['jerk_25hz']=r21.get('r21__jerk_25hz',np.nan)
+before21=len(r17)
+for x in ('jerk_raw','jerk_lp10','jerk_25hz'):
+ model17(r21,'R21','logdose',x,['acc','logsteps','logactivity','lognonwalk','weekend'],wild=True)
+ model17(r21,'R21','logdose',x,['acc','logsteps','logactivity','lognonwalk','weekend'],tag='equal_person',equal=True)
+if len(r17)>before21:
+ t=pd.DataFrame(r17[before21:]);t['holm_all']=multipletests(t.p,method='holm')[1];t.to_csv(out/'r21_independent_association.csv',index=False);print('R21 INDEPENDENT ASSOCIATION:');print(t.to_string(index=False))
+for name,rows in [('models',rows21),('contrasts',cmp21),('repeat',repeat21),('subgroups',sub21),('correlations',corr21)]:
+ if rows:
+  t=pd.DataFrame(rows)
+  if name=='contrasts':t['holm_all']=multipletests(t.p_boot,method='holm')[1]
+  t.to_csv(out/('r21_'+name+'.csv'),index=False);print('R21 '+name.upper()+':');print(t.to_string(index=False))
 
 sys.exit(0)
 
