@@ -38,9 +38,10 @@ def read(z,n,**kw):
 def key(s):return re.sub('[^a-z0-9]','',str(s).lower())
 
 # Common-rate feature extraction; unit conversion for E4 from manufacturer (64 counts/g).
-# Zephyr exported axes in g, validated by recording-level magnitude audit; no outcome-driven scaling.
+# Zephyr BioHarness 3 Log Data Descriptions (2016), section 5.10, p61: 12-bit counts, zero=2048, 83 counts/g, 4095 invalid.
+# https://www.zephyranywhere.com/media/download/bioharness-log-data-descriptions-07-apr-2016.pdf
 def harmonized(w,fs,site):
- x=w/64. if site=='wrist' else w
+ x=w/64. if site=='wrist' else (w-2048.)/83.
  if fs==100:x=resample_poly(x,1,4,axis=0)
  elif fs==32:x=resample_poly(x,25,32,axis=0)
  else:return None
@@ -112,15 +113,26 @@ with zipfile.ZipFile(src) as z:
    tc=next((cols[k] for k in ('timestamp','time','times','datetime') if k in cols),None)
    axes=next(([cols[k] for k in ks] for ks in [('x','y','z'),('ax','ay','az'),('accelx','accely','accelz'),('accelerometerx','accelerometery','accelerometerz'),('vertical','lateral','sagittal')] if all(k in cols for k in ks)),None)
    if not tc or not axes:audit.append((person,'Zephyr raw schema',list(a.columns)));continue
-   t=numeric_time(a[tc])
+   # Zephyr documented DD/MM/YYYY timestamp; ISO year-first strings and epochs retain original parser.
+   rawtime=a[tc].astype(str).str.strip()
+   slash=rawtime.str.match(r'^\d{1,2}/\d{1,2}/\d{4}\s')
+   if slash.mean()>.95:
+    dt=pd.to_datetime(rawtime,format='%d/%m/%Y %H:%M:%S.%f',errors='coerce',utc=True)
+    if dt.notna().mean()<.95:dt=pd.to_datetime(rawtime,format='%d/%m/%Y %H:%M:%S',errors='coerce',utc=True)
+    t=np.where(dt.notna(),dt.astype('int64').to_numpy()/1e9,np.nan)
+    audit.append((person,'Zephyr documented day-first format'))
+   else:t=numeric_time(a[tc])
    if t is None or not .008<np.nanmedian(np.diff(t))<.012:audit.append((person,'Zephyr timing unverified',str(a[tc].dtype),str(a[tc].iloc[0])[:30],str(a[tc].iloc[1])[:30]));continue
-   sensors.append(('chest',100,t,a[axes].apply(pd.to_numeric,errors='coerce').to_numpy(float)))
+   xx=a[axes].apply(pd.to_numeric,errors='coerce').to_numpy(float)
+   xx[(xx<0)|(xx>=4095)]=np.nan
+   sensors.append(('chest',100,t,xx))
   # E4/Zephyr and VO2 must overlap in recorded absolute time; never fit an offset to outcome.
   for site,fs,t,x in sensors:
    if not np.isfinite(t).all() or np.any(np.diff(t)<=0):audit.append((person,site,'invalid timestamps'));continue
    start=max(t[0],v.t.min());end=min(t[-1],v.t.max())
    if end-start<600:audit.append((person,site,'overlap seconds',float(end-start)));continue
-   mednorm=float(np.nanmedian(np.linalg.norm(x,axis=1)))/(64. if site=='wrist' else 1.)
+   gx=x/64. if site=='wrist' else (x-2048.)/83.
+   mednorm=float(np.nanmedian(np.linalg.norm(gx,axis=1)))
    unit_ok=.65<=mednorm<=1.6
    unit_audit.append(dict(site=site,median_norm_g=mednorm,eligible=bool(unit_ok)))
    sos=butter(4,5,fs=fs,output='sos')
@@ -134,11 +146,13 @@ with zipfile.ZipFile(src) as z:
      i,j=np.searchsorted(t,[u,u+5]);w=x[i:j]
      if len(w)<.98*5*fs or not np.isfinite(w).all():continue
      if np.max(np.abs(np.diff(t[i:j])-1/fs))>.003:continue
-     norm=np.linalg.norm(w,axis=1)
-     rms=np.sqrt(np.mean(np.sum((w-w.mean(axis=0))**2,axis=1)))
+     # Correct chest magnitude geometry before native feature extraction; keep prior wrist scale for reproducibility.
+     wn=(w-2048.)/83. if site=='chest' else w
+     norm=np.linalg.norm(wn,axis=1)
+     rms=np.sqrt(np.mean(np.sum((wn-wn.mean(axis=0))**2,axis=1)))
      mad=np.mean(abs(norm-norm.mean()))
-     jerk=np.sqrt(np.mean(np.sum(np.diff(w,axis=0)**2,axis=1)))*fs
-     k=int(fs*.5);wf=sosfiltfilt(sos,w,axis=0)[k:-k]
+     jerk=np.sqrt(np.mean(np.sum(np.diff(wn,axis=0)**2,axis=1)))*fs
+     k=int(fs*.5);wf=sosfiltfilt(sos,wn,axis=0)[k:-k]
      jlp=np.sqrt(np.mean(np.sum(np.diff(wf,axis=0)**2,axis=1)))*fs
      f.append([rms,mad,jerk,jlp])
      if unit_ok:
