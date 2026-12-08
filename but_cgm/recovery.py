@@ -954,6 +954,134 @@ for seed in (13,57,91):
 if repeat19:
  t19=pd.DataFrame(repeat19);t19.to_csv(out/'r19_repeat_nested.csv',index=False);print('R19 REPEATED CV:');print(t19.to_string(index=False))
 
+
+# R20: compact feature sets; training-fold-only calibration and operating points.
+# New models are exploratory; 20 min is a designated focal task for this round,
+# not an independently preregistered endpoint. No claim of clinical cutoffs.
+from sklearn.metrics import roc_curve, log_loss
+from scipy.special import logit, expit
+r20rng=np.random.default_rng(2026120820)
+sets20={'steps':['logsteps'],'acc_mean':['acc'],'acc_p90':['logacc90'],'acc_jerk':['logjerk'],'acc_cv':['acc_cv'],
+'acc_only':['acc','logacc90','logjerk','acc_cv'],'steps_acc_mean':['logsteps','acc'],
+'steps_acc_p90':['logsteps','logacc90'],'steps_motion':blocks18['steps_motion'],
+'noncardiac_full':blocks18['noncardiac_full']}
+z20=z18.dropna(subset=['logsteps','acc','logacc90','logjerk','acc_cv']).reset_index(drop=True)
+g20=z20.person.to_numpy();y20=z20.dose.to_numpy(float)
+def weights20(g):
+ return 1/pd.Series(g).groupby(g).transform('size').to_numpy()
+def loss20(y,p,g):
+ return float(np.average((y-p)**2,weights=weights20(g)))
+def fit20(cols,C,X,y,g):
+ m=make_pipeline(SimpleImputer(strategy='median',add_indicator=True,keep_empty_features=True),StandardScaler(),LogisticRegression(C=C,max_iter=1000))
+ m.fit(X[cols],y,logisticregression__sample_weight=weights20(g)/weights20(g).mean())
+ return m
+def calibrate20(p,y,g):
+ # Shrunk sigmoid recalibration, fit only from inner out-of-fold scores.
+ x=logit(np.clip(p,1e-5,1-1e-5)).reshape(-1,1)
+ m=LogisticRegression(C=1.,max_iter=1000)
+ m.fit(x,y,sample_weight=weights20(g)/weights20(g).mean())
+ return m
+def apply20(m,p):
+ return m.predict_proba(logit(np.clip(p,1e-5,1-1e-5)).reshape(-1,1))[:,1]
+def choose20(y,p,g):
+ # High sensitivity rule fixed before outer testing; specificity maximized subject to sensitivity >= 0.80.
+ fpr,tpr,thr=roc_curve(y,p,sample_weight=weights20(g),drop_intermediate=False)
+ ok=np.flatnonzero((tpr>=.80)&np.isfinite(thr))
+ if not len(ok):return 0.
+ return float(thr[ok[np.argmin(fpr[ok])]])
+def crossfit20(z,y,g,cols,seed):
+ raw=np.full(len(z),np.nan);cal=raw.copy();dec=raw.copy();dec50=raw.copy();thr=raw.copy()
+ outer=GroupKFold(n_splits=5,shuffle=True,random_state=seed)
+ for tr,te in outer.split(z,y,g):
+  if len(np.unique(y[tr]))<2:
+   raw[te]=cal[te]=y[tr].mean();dec[te]=float(y[tr].mean()>=.5);dec50[te]=dec[te];thr[te]=.5;continue
+  candidates=[]
+  for C in (.01,.1,1.,10.):
+   ip=np.full(len(tr),np.nan)
+   for a,b in GroupKFold(n_splits=4,shuffle=True,random_state=seed).split(z.iloc[tr],y[tr],g[tr]):
+    if len(np.unique(y[tr[a]]))<2:ip[b]=y[tr[a]].mean();continue
+    m=fit20(cols,C,z.iloc[tr[a]],y[tr[a]],g[tr[a]])
+    ip[b]=m.predict_proba(z.iloc[tr[b]][cols])[:,1]
+   candidates.append((loss20(y[tr],ip,g[tr]),C,ip))
+  _,C,ip=min(candidates,key=lambda x:x[0])
+  m=fit20(cols,C,z.iloc[tr],y[tr],g[tr]);rp=m.predict_proba(z.iloc[te][cols])[:,1]
+  cm=calibrate20(ip,y[tr],g[tr]);cp=apply20(cm,rp);ic=apply20(cm,ip)
+  t=choose20(y[tr],ic,g[tr])
+  raw[te]=rp;cal[te]=cp;dec[te]=(cp>=t);dec50[te]=(rp>=.5);thr[te]=t
+ return dict(raw=raw,cal=cal,dec=dec,dec50=dec50,threshold=thr)
+def within20(y,p,g):
+ vals=[];people=[]
+ for person in np.unique(g):
+  ix=np.flatnonzero(g==person);a=p[ix][y[ix]==1];b=p[ix][y[ix]==0]
+  if len(a) and len(b):
+   vals.append(float(np.mean((a[:,None]>b[None,:])+.5*(a[:,None]==b[None,:]))));people.append(person)
+ return pd.Series(vals,index=people,dtype=float)
+def metrics20(y,p,g,d):
+ w=weights20(g);pos=y==1;neg=~pos
+ se=float(np.average(d[pos],weights=w[pos]));sp=float(np.average(1-d[neg],weights=w[neg]))
+ ppv=float(np.average(y[d==1],weights=w[d==1])) if (d==1).any() else np.nan
+ npv=float(np.average(1-y[d==0],weights=w[d==0])) if (d==0).any() else np.nan
+ return dict(auc=float(roc_auc_score(y,p,sample_weight=w)),ap=float(average_precision_score(y,p,sample_weight=w)),brier=loss20(y,p,g),sensitivity=se,specificity=sp,ppv=ppv,npv=npv,balanced_accuracy=(se+sp)/2,within_auc=float(within20(y,p,g).mean()))
+rows20=[];contr20=[];rep20=[];cal20=[];sub20=[]
+# Primary paired comparisons defined before computing this round: ACC-only vs steps;
+# steps+ACC vs ACC-only; 1 ACC feature vs 4 ACC features.
+comparisons20=[('acc_only','steps'),('steps_motion','acc_only'),('acc_mean','acc_only'),('steps_acc_mean','steps_motion')]
+for cut in (10,20,30):
+ y=(y20>=cut).astype(int)
+ if min(y.sum(),len(y)-y.sum())<20:continue
+ oo={}
+ for name,cols in sets20.items():
+  oo[name]=crossfit20(z20,y,g20,cols,seed=20)
+  a=oo[name];m=metrics20(y,a['cal'],g20,a['dec'])
+  rawm=metrics20(y,a['raw'],g20,a['dec50'])
+  rows20.append(dict(cutoff=cut,model=name,features=len(cols),people=len(np.unique(g20)),days=len(y),positives=int(y.sum()),**m,raw_auc=rawm['auc'],raw_brier=rawm['brier'],default_sensitivity=rawm['sensitivity'],default_specificity=rawm['specificity'],threshold_median=float(np.median(a['threshold']))))
+  # Descriptive calibration in held-out scores: equal-person weighting, no adjustment using outer labels.
+  w=weights20(g20)
+  for typ in ('raw','cal'):
+   p=a[typ];q=np.clip(p,1e-5,1-1e-5)
+   try:
+    fcal=sm.GLM(y,sm.add_constant(logit(q)),family=sm.families.Binomial(),freq_weights=w/w.mean()).fit()
+    intercept,slope=map(float,fcal.params)
+   except Exception:intercept=slope=np.nan
+   cal20.append(dict(cutoff=cut,model=name,probability=typ,mean_pred=float(np.average(p,weights=w)),observed=float(np.average(y,weights=w)),intercept=intercept,slope=slope,brier=loss20(y,p,g20)))
+ # Paired participant bootstrap: inference conditional on predictions (not full refitting).
+ w,W,n=draw_weights19(g20,B=5000)
+ for a,b in comparisons20:
+  aa=oo[a];bb=oo[b]
+  for typ in ('AUC','Brier','within_AUC'):
+   if typ=='AUC':
+    pa,da=auc_boot19(y,aa['cal'],w,W);pb,db=auc_boot19(y,bb['cal'],w,W);point=pa-pb;bs=da-db
+   elif typ=='Brier':
+    point,bs=avg_boot19((y-bb['cal'])**2-(y-aa['cal'])**2,w,W)
+   else:
+    v=within20(y,aa['cal'],g20)-within20(y,bb['cal'],g20);v=v.dropna().to_numpy()
+    point=float(v.mean());bs=r20rng.choice(v,size=(5000,len(v)),replace=True).mean(axis=1)
+   finite=bs[np.isfinite(bs)]
+   # Directional tail area relative to zero, approximate bootstrap p; Holm across declared contrasts.
+   pv=float(min(1,2*min((1+np.sum(finite<=0))/(len(finite)+1),(1+np.sum(finite>=0))/(len(finite)+1))))
+   q=np.quantile(finite,[.025,.05,.95,.975]);margin=.01 if typ=='Brier' else .05
+   contr20.append(dict(cutoff=cut,model=a,reference=b,metric=typ,improvement=point,lo=q[0],hi=q[3],one_sided_lower=q[1],p_boot=pv,margin=margin,exploratory_noninferior=bool(q[1]>-margin)))
+ # Subgroups: assess the already-trained models, not retrain in small strata.
+ for label,mask in [('high_HR_coverage',z20.hr_minutes.to_numpy()>=.95*1440),('no_logged_nonwalking',z20.nonwalk_minutes.to_numpy()==0),('Garmin',z20.get('subject__watch',pd.Series('',index=z20.index)).astype(str).to_numpy()=='Garmin')]:
+  if mask.sum()<30 or min(y[mask].sum(),mask.sum()-y[mask].sum())<10:continue
+  for name in ('steps','acc_mean','acc_only','steps_motion','noncardiac_full'):
+   a=oo[name];sub20.append(dict(cutoff=cut,subset=label,model=name,people=len(np.unique(g20[mask])),days=int(mask.sum()),**metrics20(y[mask],a['cal'][mask],g20[mask],a['dec'][mask])))
+ # Repeat outer split as sensitivity; no pooling repeats as independent observations.
+ for seed in (13,57,91):
+  for name in ('steps','acc_mean','acc_only','steps_acc_mean','steps_motion','noncardiac_full'):
+   a=crossfit20(z20,y,g20,sets20[name],seed)
+   rep20.append(dict(cutoff=cut,seed=seed,model=name,**metrics20(y,a['cal'],g20,a['dec'])))
+if rows20:
+ t=pd.DataFrame(rows20);t.to_csv(out/'r20_models.csv',index=False);print('R20 MODELS:');print(t.to_string(index=False))
+ t=pd.DataFrame(contr20);t['holm_all']=multipletests(t.p_boot,method='holm')[1]
+ # Expose separate multiplicity across all 36 declared contrasts; do not use nominal CIs as corrected.
+ t.to_csv(out/'r20_contrasts.csv',index=False);print('R20 CONTRASTS:');print(t.to_string(index=False))
+ t=pd.DataFrame(rep20);t.to_csv(out/'r20_repeated_cv.csv',index=False);print('R20 REPEATED CV:');print(t.to_string(index=False))
+ t=pd.DataFrame(cal20);t.to_csv(out/'r20_calibration.csv',index=False);print('R20 CALIBRATION:');print(t.to_string(index=False))
+ if sub20:
+  t=pd.DataFrame(sub20);t.to_csv(out/'r20_subgroups.csv',index=False);print('R20 SUBGROUPS:');print(t.to_string(index=False))
+else:print('R20 NO ELIGIBLE MODELS')
+
 sys.exit(0)
 
 # R15 analysis: inventory, next-calendar-day outcomes, group-aware nested validation.
