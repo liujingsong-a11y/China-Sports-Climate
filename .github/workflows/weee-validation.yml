@@ -1,0 +1,34 @@
+name: WEEE metabolic validation
+on:
+  push:
+    branches: [but-cgm-recovery]
+    paths:
+      - 'external_validation/weee.py'
+      - '.github/workflows/weee-validation.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: pip install 'pandas>=2.2,<3' numpy scipy scikit-learn statsmodels
+      - name: Download official archive and verify published MD5
+        run: |
+          curl --fail --location --retry 3 'https://zenodo.org/records/6420886/files/dataset.zip?download=1' -o weee.zip
+          echo '23e411c566f1c734e74e23fa76bd1ab0  weee.zip' | md5sum -c -
+      - name: Audit raw files and validate oxygen uptake
+        run: python external_validation/weee.py weee.zip results
+      - name: Upload aggregate results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: weee-validation
+          path: results/
+          if-no-files-found: warn
