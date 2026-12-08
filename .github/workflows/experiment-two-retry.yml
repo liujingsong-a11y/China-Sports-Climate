@@ -1,0 +1,50 @@
+name: Experiment two official download retry
+on:
+  push:
+    branches: [exercise-data-access-audit]
+    paths: ['.github/workflows/experiment-two-retry.yml']
+permissions:
+  contents: read
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Check public official links and validate archives
+        run: |
+          python - <<'PY'
+          import urllib.request, urllib.error, json, zipfile, tempfile, hashlib
+          links = [
+              ('DataCite metadata','https://api.datacite.org/dois/10.3886/E236946V1'),
+              ('openICPSR DOI','https://doi.org/10.3886/E236946V1'),
+              ('openICPSR project','https://www.openicpsr.org/openicpsr/project/236946/version/V1/view'),
+              ('AEA supplementary ZIP','https://www.aeaweb.org/articles/materials/26069')
+          ]
+          for label,url in links:
+              print('SOURCE:',label,flush=True)
+              try:
+                  req=urllib.request.Request(url,headers={'User-Agent':'Research-reproducibility-audit/1.0'})
+                  with urllib.request.urlopen(req,timeout=30) as r:
+                      print('STATUS:',r.status,'TYPE:',r.headers.get('Content-Type'),'LENGTH:',r.headers.get('Content-Length'),flush=True)
+                      first=r.read(65536)
+                      if label=='DataCite metadata':
+                          d=json.loads(first+r.read(1000000)).get('data',{}).get('attributes',{})
+                          print('TITLE:',d.get('titles'),'URL:',d.get('url'),'RIGHTS:',d.get('rightsList'))
+                      elif first.startswith(b'PK'):
+                          with tempfile.TemporaryFile() as f:
+                              f.write(first); n=len(first); h=hashlib.sha256(first)
+                              while chunk:=r.read(1048576):
+                                  n+=len(chunk)
+                                  if n>1000000000: raise ValueError('1GB cap')
+                                  h.update(chunk); f.write(chunk)
+                              f.seek(0)
+                              with zipfile.ZipFile(f) as z:
+                                  items=z.infolist()
+                                  data=[i for i in items if i.filename.lower().endswith(('.dta','.csv','.sav','.rds','.parquet','.xlsx','.sas7bdat','.feather','.tab','.tsv'))]
+                                  print('ZIP VALID:',n,'SHA256:',h.hexdigest(),'FILES:',len(items),'DATA-LIKE FILES:',len(data))
+                                  for i in items[:100]: print('MEMBER:',i.filename,'BYTES:',i.file_size)
+                      else:
+                          print('Not a ZIP. No participant data obtained.')
+              except Exception as e:
+                  print('FAILED:',type(e).__name__,str(e),flush=True)
+          PY
