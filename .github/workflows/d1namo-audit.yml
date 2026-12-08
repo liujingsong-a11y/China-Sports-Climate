@@ -1,0 +1,27 @@
+name: D1NAMO provenance and rights audit
+on:
+  push:
+    branches: [but-cgm-recovery]
+    paths:
+      - 'external_validation/d1namo_audit.py'
+      - '.github/workflows/d1namo-audit.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install requests
+      - run: python external_validation/d1namo_audit.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: d1namo-source-audit
+          path: results/d1namo/
+          if-no-files-found: warn
