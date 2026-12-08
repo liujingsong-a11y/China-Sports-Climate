@@ -51,9 +51,15 @@ def times(v):
   mask=r.isna()&v.notna()
   if mask.any():r.loc[mask]=pd.to_datetime(v.loc[mask],format=fmt,errors='coerce')
  return r.astype('datetime64[ns]')
+def acc_g(z):
+ # Zephyr BioHarness 3 Log Data Descriptions, 2016-APR-07, section 5.10 p.61:
+ # raw 12-bit counts, zero 2048, 83 counts/g, 4095 invalid.
+ raw=z[['Vertical','Lateral','Sagittal']].apply(pd.to_numeric,errors='coerce').to_numpy(float)
+ valid=np.isfinite(raw)&(raw>=0)&(raw<4095)&(raw==np.floor(raw))
+ return np.where(valid,(raw-2048.)/83.,np.nan)
 def epoch_features(z):
  t=times(z.Time)
- x=z[['Vertical','Lateral','Sagittal']].apply(pd.to_numeric,errors='coerce').to_numpy(float)
+ x=acc_g(z)
  ns=t.astype('int64').to_numpy(); bins=ns//5000000000
  cuts=np.r_[0,np.flatnonzero(np.diff(bins)!=0)+1,len(bins)]
  starts=cuts[:-1];ends=cuts[1:];sel=(ends-starts)==500
@@ -125,9 +131,10 @@ with tempfile.TemporaryDirectory() as tmp:
    with z.open(pair['acc']) as r:
     for block in pd.read_csv(r,usecols=['Time','Vertical','Lateral','Sagittal'],chunksize=500000):
      if not checked:
-      x=block[['Vertical','Lateral','Sagittal']].apply(pd.to_numeric,errors='coerce').to_numpy(float)
+      x=acc_g(block)
+      diagnostics['converted_sample_valid_fraction'].append(np.isfinite(x).all(axis=1).mean())
       n=np.linalg.norm(x,axis=1);n=n[np.isfinite(n)&(n>0)]
-      diagnostics['first_block_norm_median'].append(np.median(n) if len(n) else np.nan)
+      diagnostics['converted_first_block_norm_g_median'].append(np.median(n) if len(n) else np.nan)
       t0=times(block.Time);diagnostics['acc_timestamp_valid_fraction'].append(t0.notna().mean())
       dd=t0.diff().dt.total_seconds().dropna().to_numpy()*1000
       diagnostics['median_acc_interval_ms'].append(np.median(dd) if len(dd) else np.nan)
