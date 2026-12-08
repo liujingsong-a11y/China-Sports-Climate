@@ -1,0 +1,117 @@
+name: Experiment one psychology questionnaire harmonization
+on:
+  push:
+    branches: [exercise-data-access-audit]
+    paths: ['.github/workflows/experiment-one-questionnaire-audit.yml']
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Install analysis dependencies
+        run: python -m pip install pandas numpy scipy statsmodels
+      - name: Download verify and analyze
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import urllib.request, hashlib, tempfile, pathlib, zipfile, io, json
+          import pandas as pd, numpy as np, statsmodels.formula.api as smf
+          from urllib.parse import quote
+          def get(url):
+              return urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'Research-reproducibility-audit/1.0'}),timeout=90)
+          with get('https://zenodo.org/api/records/18969189') as res:
+              rec=json.load(res)
+          assert rec['metadata']['access_right']=='open'
+          f=next(x for x in rec['files'] if x['key']=='NCDs 2018.zip')
+          with tempfile.TemporaryDirectory() as tmp:
+              dest=pathlib.Path(tmp)/'source.zip'
+              h=hashlib.md5(); n=0
+              with get('https://zenodo.org/records/18969189/files/'+quote(f['key'])+'?download=1') as res,dest.open('wb') as w:
+                  while chunk:=res.read(1048576):
+                      n+=len(chunk)
+                      if n>1000000000:raise ValueError('size limit')
+                      h.update(chunk);w.write(chunk)
+              assert n==f['size'] and 'md5:'+h.hexdigest()==f['checksum']
+              print('Verified download bytes',n)
+              z=zipfile.ZipFile(dest)
+              def load(n):
+                  paths=[x for x in z.namelist() if '/raw/' in x and x.endswith('/'+n)]
+                  assert len(paths)==1,(n,paths)
+                  return pd.read_stata(io.BytesIO(z.read(paths[0])),convert_categoricals=False)
+              r=load('respondent_most_recent_info.dta')
+              t=load('master_fitbit_tracking_data_for_merge.dta')
+              d0=load('fitbit_data_website.dta')
+              print('Raw dimensions',r.shape,t.shape,d0.shape)
+              print('Respondent columns',list(r.columns))
+              print('Tracking columns',list(t.columns))
+              print('Fitbit columns',list(d0.columns))
+              required=['unique_id','real_launch','contract_treatment','withdrew_preCL','latest_survey','latest_status_code','group','contract_begin','contract_end','phase_in_begin','phase_in_end','withdrew_date']
+              assert all(c in r for c in required),[c for c in required if c not in r]
+              r=r[(r.real_launch==1)&r.contract_treatment.notna()&(r.withdrew_preCL==0)].copy()
+              r=r[~((r.latest_survey=='TP')&~r.latest_status_code.astype(str).str.contains('4'))]
+              print('Group counts',r.groupby(['contract_treatment','group'],dropna=False).size().to_string())
+              assert not r.unique_id.duplicated().any()
+              if 'date_out' in t:t=t.sort_values('date_out',na_position='first')
+              t=t.drop_duplicates(['unique_id','date'],keep='last')
+              assert not d0.duplicated(['fitbit_id','date']).any()
+              cols=['unique_id','date','fitbit_id']+[x for x in ['fitbit_lost','fitbit_broken'] if x in t]
+              d=t[cols].merge(d0,on=['fitbit_id','date'],how='left',validate='many_to_one').merge(r[['unique_id','contract_treatment','group','contract_begin','contract_end','phase_in_begin','phase_in_end','withdrew_date']],on='unique_id',validate='many_to_one')
+              d['day']=(d.date-d.contract_begin).dt.days
+              ok=d.steps.gt(0)&(d.withdrew_date.isna()|d.date.le(d.withdrew_date))
+              for c in ['fitbit_lost','fitbit_broken']:
+                  if c in d:ok&=d[c].fillna(0).ne(1)
+              d.loc[~ok,'steps']=np.nan
+              b=d[d.date.between(d.phase_in_begin,d.phase_in_end)].groupby('unique_id').steps.mean().rename('baseline')
+              a=d[d.day.between(0,27)&d.date.le(d.contract_end)].sort_values(['unique_id','day']).copy()
+              a['lag']=a.groupby('unique_id').steps.shift()
+              a['gap']=a.groupby('unique_id').day.diff()
+              a['sq']=(a.steps-a.lag).pow(2).where(a.gap.eq(1))
+              a['logsq']=(np.log1p(a.steps)-np.log1p(a.lag)).pow(2).where(a.gap.eq(1))
+              p=a.groupby('unique_id').agg(n=('steps','count'),mean=('steps','mean'),sd=('steps','std'),pairs=('sq','count'),rmssd=('sq',lambda s:np.sqrt(s.mean())),logrmssd=('logsq',lambda s:np.sqrt(s.mean()))).join(b).join(r.set_index('unique_id')[['group','contract_treatment']])
+              p['cv']=p.sd/p['mean']
+              p=p[(p.n>=20)&(p.pairs>=10)]
+              print('Eligible N',len(p))
+              import re
+              out=pathlib.Path('questionnaire-audit');out.mkdir(exist_ok=True)
+              # Only use the actual NCD18 survey files. NCD15 historical reference data are not counted as NCD18.
+              records=[]
+              for file in ['BL_combined.dta','EL_combined.dta','BCA_combined.dta','CH_combined.dta','IAS_clean_stripped_all.dta']:
+                  paths=[x for x in z.namelist() if '/raw/' in x and x.endswith('/'+file)]
+                  if len(paths)!=1:continue
+                  with pd.io.stata.StataReader(io.BytesIO(z.read(paths[0]))) as sr:
+                      labs=sr.variable_labels()
+                  names=[k for k,v in labs.items() if re.search(r'^(q6_1[89]|q6_2[0-9]|q8_2[0-9]|q8_3[0-4]|q10_[0-9]+|q2_2[5-9]|pa10_patient)$|^q(6_2[0-9]|8_2[0-9]|8_3[0-4])_',k,re.I) or re.search(r'confidence|confident|self.control|willpower|patient|patience|procrastin|postpone|last minute|tomorrow|peaceful|nervous|energy|depress|sad|happy|satisf|stress|worry|motivat|enjoy|exercise.*(plan|boring|unpleasant)|physical activity.*(plan|boring|unpleasant|feel good)|time prefer|risk prefer|habit|optimis|pessimis|social support',v,re.I)]
+                  names=[k for k in names if not re.search(r'note|comment|hint|tamil|intro|calc|_info|_check',k,re.I) and k!='unique_id']
+                  if 'unique_id' not in labs:continue
+                  df=pd.read_stata(io.BytesIO(z.read(paths[0])),columns=['unique_id']+names,convert_categoricals=False)
+                  # Uniqueness audit instead of arbitrary duplicate resolution.
+                  print('SURVEY',file,'ROWS',len(df),'DUP_IDS',int(df.unique_id.duplicated().sum()))
+                  for sample,ids in [('raw_preliminary',r.unique_id),('28day_pilot',p.index)]:
+                      x=df[df.unique_id.isin(ids)]
+                      for k in names:
+                          non=x[k].notna() & x[k].astype(str).str.strip().ne('')
+                          count=x.loc[non,'unique_id'].nunique()
+                          numeric=pd.api.types.is_numeric_dtype(x[k])
+                          counts=x.loc[non,k].value_counts().sort_index() if numeric else pd.Series(dtype=int)
+                          # No free text values or individual records.
+                          dist=json.dumps({str(a):int(b) for a,b in counts.items()}) if len(counts)<=15 else ''
+                          records.append(dict(survey=file,sample=sample,variable=k,label=labs[k],N=len(ids),observed=count,distribution=dist))
+                          if sample=='28day_pilot' and count>0:print('MEASURE',file,k,'N',count,'/',len(ids),'LABEL',labs[k][:155],'DISTRIBUTION',dist)
+              pd.DataFrame(records).to_csv(out/'psychological_measure_inventory.csv',index=False)
+              # Author code reveals original harmonization and sample rules, not individual data.
+              for name in z.namelist():
+                  if name.endswith('.do') and 'resp_level_v15' in name:
+                      lines=z.read(name).decode('utf8','replace').splitlines()
+                      for i,s in enumerate(lines):
+                          if re.search(r'(?i)(q8_2[0-9]|q8_3[0-4]|q2_27_patience|q6_(energy|peaceful|blue|past_month)|self.control|BL_procrastination_index)',s):
+                              print('AUTHOR CODE',i+1,s.strip()[:250])
+          PY
+      - name: Save questionnaire metadata only
+        uses: actions/upload-artifact@v4
+        with:
+          name: experiment-one-questionnaire-audit
+          path: questionnaire-audit/
+          if-no-files-found: error
+          retention-days: 30
