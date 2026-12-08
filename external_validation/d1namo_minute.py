@@ -35,19 +35,36 @@ def features(a):
  return z
 
 audit=collections.Counter();tables=[]
+diagnostics=collections.defaultdict(list)
+def report():
+ d={}
+ for k,v in diagnostics.items():
+  v=np.asarray(v,dtype=float);v=v[np.isfinite(v)]
+  if len(v):d[k]={'n':len(v),'min':float(v.min()),'median':float(np.median(v)),'max':float(v.max())}
+ p={'counts':dict(audit),'distributions':d}
+ (out/'d1namo_diagnostic.json').write_text(json.dumps(p,indent=2))
+ print('D1 DIAGNOSTIC',json.dumps(p),flush=True)
+
 def times(v):
- return pd.to_datetime(v,format='%d/%m/%Y %H:%M:%S.%f',errors='coerce')
+ r=pd.to_datetime(v,format='%d/%m/%Y %H:%M:%S.%f',errors='coerce')
+ for fmt in ('%d/%m/%Y %H:%M:%S','%Y-%m-%d %H:%M:%S.%f','%Y-%m-%d %H:%M:%S'):
+  mask=r.isna()&v.notna()
+  if mask.any():r.loc[mask]=pd.to_datetime(v.loc[mask],format=fmt,errors='coerce')
+ return r.astype('datetime64[ns]')
 def epoch_features(z):
  t=times(z.Time)
  x=z[['Vertical','Lateral','Sagittal']].apply(pd.to_numeric,errors='coerce').to_numpy(float)
  ns=t.astype('int64').to_numpy(); bins=ns//5000000000
  cuts=np.r_[0,np.flatnonzero(np.diff(bins)!=0)+1,len(bins)]
  starts=cuts[:-1];ends=cuts[1:];sel=(ends-starts)==500
+ audit['epochs_seen']+=len(starts)
+ audit['epochs_exact_500']+=int(sel.sum())
  starts=starts[sel];ends=ends[sel]
  if not len(starts):return pd.DataFrame(columns=['epoch']+cols)
  ix=starts[:,None]+np.arange(500)
  dt=np.diff(ns[ix],axis=1)
  good=(dt>=8000000).all(axis=1)&(dt<=12000000).all(axis=1)&(ns[starts]!=np.iinfo('int64').min)
+ audit['epochs_interval_pass']+=int(good.sum())
  starts=starts[good];ix=ix[good]
  if not len(starts):return pd.DataFrame(columns=['epoch']+cols)
  v=features(x[ix]);q=pd.DataFrame(v,columns=cols);q['epoch']=bins[starts]
@@ -68,28 +85,41 @@ with tempfile.TemporaryDirectory() as tmp:
   for n in z.namelist():
    if not n.lower().endswith('.csv'):continue
    path=PurePosixPath(n);parts=path.parts
-   if 'sensor_data' not in parts:continue
+   audit['csv_seen']+=1
+   if 'sensor_data' not in parts:audit['no_sensor_data_component']+=1;continue
    k=parts.index('sensor_data')
    if k<1:continue
    with z.open(n) as r:header=r.readline().decode('utf-8-sig').strip().split(',')
    header=[v.strip().strip('"') for v in header]
    kind='acc' if {'Time','Vertical','Lateral','Sagittal'}<=set(header) else 'hr' if {'Time','HR','HRConfidence'}<=set(header) else None
    if kind:
+    audit['files_'+kind]+=1
     key=(parts[k-1],str(path.parent))
     if kind in pairs[key]:pairs[key]['duplicate']=True
     pairs[key][kind]=n
   audit['sessions_found']=len(pairs)
+  audit['paired_sessions']=sum(set(p)=={'acc','hr'} for p in pairs.values())
+  audit['people_detected']=len(set(k[0] for k in pairs))
+  report()
   assert len(set(k[0] for k in pairs))<=20
   for (person,session),pair in sorted(pairs.items()):
    if set(pair)!={'acc','hr'}:audit['unpaired_or_duplicate']+=1;continue
    with z.open(pair['hr']) as r:
     hr=pd.read_csv(r,usecols=['Time','HR','HRConfidence'])
    t=times(hr.Time);v=pd.to_numeric(hr.HR,errors='coerce');c=pd.to_numeric(hr.HRConfidence,errors='coerce')
-   if c.dropna().empty or c.min()<0 or c.max()>100:audit['confidence_scale_fail']+=1;continue
-   valid=t.notna()&v.between(30,220)&c.ge(80)
+   diagnostics['hr_timestamp_valid_fraction'].append(t.notna().mean())
+   diagnostics['hr_confidence_in_range_fraction'].append(c.between(0,100).mean())
+   diagnostics['hr_confidence_median'].append(c[c.between(0,100)].median())
+   diagnostics['hr_valid_bpm_fraction'].append(v.between(30,220).mean())
+   # Out-of-range confidence values are invalid rows, not grounds to discard all otherwise valid rows.
+   # No change to the prespecified 80% threshold.
+   if not c.between(0,100).any():audit['confidence_scale_fail']+=1;continue
+   valid=t.notna()&v.between(30,220)&c.between(80,100)
+   diagnostics['hr_joint_valid_fraction'].append(valid.mean())
    hr=pd.DataFrame({'t':t[valid].dt.floor('s'),'hr':v[valid]}).groupby('t').hr.median()
    hr=hr[(hr.index.hour>=6)&(hr.index.hour<23)]
    mm=hr.groupby(hr.index.floor('min')).agg(['median','count']);mm=mm[mm['count']>=48]
+   diagnostics['hr_valid_minutes_per_session'].append(len(mm))
    if len(mm)<120:audit['insufficient_hr']+=1;continue
    feats=[];carry=None;checked=False
    with z.open(pair['acc']) as r:
@@ -97,6 +127,11 @@ with tempfile.TemporaryDirectory() as tmp:
      if not checked:
       x=block[['Vertical','Lateral','Sagittal']].apply(pd.to_numeric,errors='coerce').to_numpy(float)
       n=np.linalg.norm(x,axis=1);n=n[np.isfinite(n)&(n>0)]
+      diagnostics['first_block_norm_median'].append(np.median(n) if len(n) else np.nan)
+      t0=times(block.Time);diagnostics['acc_timestamp_valid_fraction'].append(t0.notna().mean())
+      dd=t0.diff().dt.total_seconds().dropna().to_numpy()*1000
+      diagnostics['median_acc_interval_ms'].append(np.median(dd) if len(dd) else np.nan)
+      diagnostics['acc_interval_8_12ms_fraction'].append(np.mean((dd>=8)&(dd<=12)) if len(dd) else np.nan)
       if not len(n) or not .8<=np.median(n)<=1.2:break
       checked=True
      if carry is not None:block=pd.concat([carry,block],ignore_index=True)
@@ -112,16 +147,21 @@ with tempfile.TemporaryDirectory() as tmp:
    if q.empty:audit['no_valid_epochs']+=1;continue
    q['t']=pd.to_datetime(q.epoch*5,unit='s').dt.floor('min')
    cnt=q.groupby('t').size();q=q.groupby('t')[cols].mean();q=q.loc[cnt[cnt>=10].index]
+   audit['acc_valid_minutes']+=len(q)
    q=q.join(mm[['median']],how='inner').rename(columns={'median':'hr'})
+   audit['matched_minutes_before_day_gate']+=len(q)
+   if q.empty:audit['empty_time_join']+=1;continue
    q['person']=person;q['day']=q.index.strftime('%Y-%m-%d');q['minute']=q.index.hour*60+q.index.minute
    tables.append(q.reset_index(drop=True));audit['matched_sessions']+=1
    print('D1 progress matched sessions:',audit['matched_sessions'],flush=True)
-assert tables,'No matched signal records'
+report()
+assert tables,'No matched signal records; see d1namo_diagnostic.json'
 q=pd.concat(tables,ignore_index=True)
 dup=q.duplicated(['person','day','minute'],keep=False);audit['duplicate_minutes_removed']=int(dup.sum());q=q.loc[~dup]
 n=q.groupby(['person','day']).size();q=q.set_index(['person','day']).loc[lambda x:x.index.isin(n[n>=120].index)].reset_index()
 n=q.groupby('person').day.nunique();q=q[q.person.isin(n[n>=2].index)].reset_index(drop=True)
 print('D1 SAMPLE',dict(people=q.person.nunique(),days=q[['person','day']].drop_duplicates().shape[0],minutes=len(q),audit=dict(audit)),flush=True)
+report()
 assert q.person.nunique()>=10
 for c in mag+['jerk','lp5','spectral_exact']:q[c]=np.log1p(q[c])
 assert np.allclose(q.jerk,q.spectral_exact,rtol=1e-8,atol=1e-10)
