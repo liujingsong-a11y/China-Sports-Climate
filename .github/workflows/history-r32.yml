@@ -1,0 +1,33 @@
+name: R32 historical HR benchmark audit
+on:
+  push:
+    branches: [but-cgm-recovery]
+    paths:
+      - 'external_validation/history_r32.py'
+      - '.github/workflows/history-r32.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'numpy<3' 'pandas>=2.2,<3' scipy 'scikit-learn>=1.7,<2' h5py statsmodels awscli requests
+      - run: aws s3 sync --no-sign-request s3://physionet-open/but-cgm/1.0.0/ data/ --exclude '*' --include '*_HR.csv' --include 'SHA256SUMS.txt' --only-show-errors
+      - run: python -m py_compile external_validation/history_r32.py
+      - run: python external_validation/history_r32.py data results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r32-historical-hr-aggregate
+          path: results/
+          if-no-files-found: warn
